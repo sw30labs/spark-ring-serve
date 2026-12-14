@@ -2566,7 +2566,39 @@ def cmd_standalone_use(cfg: dict, node: str, sink: "_Sink", *, hermes_target: st
         sink.fail(str(exc))
 
 
-def cmd_use(cfg: dict, node: str, json_mode: bool = False, hermes_target: str = "local") -> None:
+def ring_hermes_endpoint(cfg: dict, status: dict) -> dict | None:
+    """The live 4-Spark ring model Hermes should use, or None.
+
+    Reads the same mia-ring rows as `status --json` (a row is live when the card's
+    served name answers on its ring port). The Hermes URL is the head's usual
+    Hermes host (cluster.lan_url, e.g. sparkone.local) on that ring port, and the
+    model id is the id /v1/models lists on that port.
+    """
+    rows = [row for row in status.get("mia_ring") or []
+            if isinstance(row, dict) and row.get("ready") and row.get("model") and not row.get("error")]
+    if not rows:
+        return None
+    if len(rows) > 1:
+        raise ControllerError("more than one ring model answers (" + ", ".join(sorted(r["model"] for r in rows))
+                              + "); stop all but one before selecting it in Hermes. Hermes was not changed.")
+    row = rows[0]
+    mid = row["model"]
+    model = cfg["models"].get(mid)
+    if model is None:
+        return None
+    ring_url = str(row.get("url") or "").rstrip("/")
+    port = urlsplit(ring_url).port or int(model.get("port") or 0)
+    ids = mia_ring.served_models(ring_url)
+    served = str(row.get("served") or model.get("served_name") or "")
+    if served not in ids:
+        served = ids[0] if ids else served
+    head = urlsplit(cfg["cluster"]["lan_url"])
+    base = f"{head.scheme}://{head.hostname}:{port}/v1"
+    return {"model": mid, "served": served, "url": base, "port": port, "host": cfg["cluster"]["head"]}
+
+
+def cmd_use(cfg: dict, node: str, json_mode: bool = False, hermes_target: str = "local",
+            print_only: bool = False) -> None:
     sink = _Sink(json_mode)
     if standalone.is_standalone(cfg, node):
         cmd_standalone_use(cfg, node, sink, hermes_target=hermes_target)
@@ -2579,9 +2611,34 @@ def cmd_use(cfg: dict, node: str, json_mode: bool = False, hermes_target: str = 
         hermes_host = cfg["cluster"]["head"] if hermes_target == "spark" else None
         with controller.lock():
             status = collect_status(cfg)
-            current = next(item for item in status["nodes"] if item["node"] == node)
+            current = next((item for item in status["nodes"] if item["node"] == node), None)
+            if current is None or not current["can_use"] or not current.get("model"):
+                # No verified model on :8000: a serving 4-Spark ring model (ports 8020-8050) can be selected instead.
+                ring_pick = ring_hermes_endpoint(cfg, status) if node in ("head", "worker") else None
+                if ring_pick is not None:
+                    model = dict(cfg["models"][ring_pick["model"]], served_name=ring_pick["served"])
+                    if print_only:
+                        detail = (f"would point Hermes on {'the head Spark ' + hermes_host if hermes_host else 'this Mac'} "
+                                  f"at {ring_pick['url']} model {ring_pick['served']} ({ring_pick['model']}); nothing written")
+                    else:
+                        detail, ok = _hermes_patch(cfg, ring_pick["model"], model, False, remote_host=hermes_host,
+                                                   base_url=ring_pick["url"], move_ds4=False)
+                        if not ok:
+                            raise ControllerError(detail)
+                    sink.event("hermes", detail=detail)
+                    sink.event("selected", node="head", host=ring_pick["host"], served=ring_pick["served"],
+                               url=ring_pick["url"], model=ring_pick["model"], ring=True,
+                               hermes_target=hermes_target, hermes_host=hermes_host)
+                    return
+                if print_only:
+                    raise ControllerError(f"{(current or {}).get('host', node)}: no verified model endpoint is ready to select")
+            if current is None:
+                raise ControllerError(f"{node}: no status row")
             if not current["can_use"] or not current.get("model"):
                 raise ControllerError(f"{current['host']}: no verified model endpoint is ready to select")
+            if print_only:
+                sink.event("hermes", detail=f"would select {current['model']} on {current['url']} (the :8000 path); nothing written")
+                return
             mid = current["model"]
             model = cfg["models"][mid]
             selected = "both" if int(model.get("nnodes") or cfg["cluster"].get("nnodes") or 2) > 1 else node
@@ -2693,6 +2750,8 @@ def build_parser(extra_nodes: tuple[str, ...] = (), ring_nodes: tuple[str, ...] 
     use.add_argument("--hermes-target", choices=["local", "spark"], default="local",
                      help="Hermes config to update: this Mac (default) or the configured head Spark")
     use.add_argument("--json", action="store_true", help="emit JSON-line progress")
+    use.add_argument("--print-only", action="store_true",
+                     help="show the Hermes endpoint and model that would be selected, write nothing")
 
     logs = sub.add_parser("logs", help="docker logs on head (or worker)")
     logs.add_argument("-f", "--follow", action="store_true")
@@ -2846,7 +2905,8 @@ def main(argv: list[str] | None = None) -> None:
             die(str(exc))
     elif args.cmd == "use":
         _JSON_MODE = bool(args.json)
-        cmd_use(cfg, args.node, json_mode=args.json, hermes_target=args.hermes_target)
+        cmd_use(cfg, args.node, json_mode=args.json, hermes_target=args.hermes_target,
+                print_only=getattr(args, "print_only", False))
     elif args.cmd == "logs":
         cmd_logs(cfg, args.follow, args.which)
     elif args.cmd == "reboot":

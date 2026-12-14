@@ -440,6 +440,16 @@ enum RingFacts {
     }
 }
 
+/// One mia_ring row of status --json: a ring card whose served name answers on its ring port.
+struct MiaRingLive: Codable {
+    var model: String? = nil
+    var served: String? = nil
+    var url: String? = nil
+    var host: String? = nil
+    var ready: Bool? = nil
+    var error: String? = nil
+}
+
 struct ClusterStatus: Codable {
     let head: String
     let worker: String
@@ -466,6 +476,14 @@ struct ClusterStatus: Codable {
     /// 4-Spark ring: extra member rows and SSH hosts in rank (cable) order.
     var ring_nodes: [String]? = nil
     var ring_order: [String]? = nil
+    /// Live mia-ring recipes (or one row with an error). Absent from older CLIs.
+    var mia_ring: [MiaRingLive]? = nil
+
+    /// The single live ring model, if exactly one answers; Hermes can then select it on the head.
+    var liveRingModel: MiaRingLive? {
+        let live = (mia_ring ?? []).filter { $0.ready == true && $0.model != nil && $0.error == nil }
+        return live.count == 1 ? live[0] : nil
+    }
 }
 
 enum HermesTarget: String, CaseIterable {
@@ -955,8 +973,20 @@ final class CLIRunner: ObservableObject {
         }
     }
 
+    /// A ring model is serving (mia_ring row) and sparkone :8000 has no verified model of its own.
+    var ringHermesAvailable: Bool {
+        status?.liveRingModel != nil && !(nodes.first(where: { $0.node == "head" })?.canUseInHermes ?? false)
+    }
+
+    /// Whether a pair panel's (or the bottom row's) Use in Hermes can act: the node itself is
+    /// verified on :8000, or a ring model is serving and the CLI use selects its ring endpoint.
+    func canUseInHermes(_ node: SparkNodeStatus) -> Bool {
+        if node.canUseInHermes { return true }
+        return node.isPairRole && ringHermesAvailable
+    }
+
     func useInHermes(node: String, target: HermesTarget = .local) {
-        guard !isBusy, nodes.first(where: { $0.node == node })?.canUseInHermes == true else { return }
+        guard !isBusy, let row = nodes.first(where: { $0.node == node }), canUseInHermes(row) else { return }
         activeCommand = "use"
         transitionNode = node
         preparingModel = nil
@@ -1803,10 +1833,12 @@ struct MainView: View {
                         runner.useInHermes(node: head.node, target: .local)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(runner.isBusy || !head.canUseInHermes)
+                    .disabled(runner.isBusy || !runner.canUseInHermes(head))
                     .accessibilityLabel("Use the ring model on \(head.host) in Hermes on this Mac")
-                    .help(head.canUseInHermes
-                          ? "Update Hermes on this Mac to the ring endpoint on \(head.host)"
+                    .help(runner.ringHermesAvailable
+                          ? "Update Hermes on this Mac to the ring model \(runner.status?.liveRingModel?.served ?? "") on \(head.host)"
+                          : head.canUseInHermes
+                          ? "Update Hermes on this Mac to the model serving on \(head.host)"
                           : "Available once a ring model is serving on \(head.host)")
                 }
                 Button(RingFacts.stopAllTitle(pairTitle: runner.pairStopTitle, ringConfigured: runner.ringConfigured)) {
@@ -2089,9 +2121,11 @@ struct SparkNodePanel: View {
                         runner.useInHermes(node: node.node, target: target)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(runner.isBusy || !node.canUseInHermes)
+                    .disabled(runner.isBusy || !runner.canUseInHermes(node))
                     .accessibilityLabel("Use model on \(node.host) in \(target.title)")
-                    .help(target == .local
+                    .help(runner.ringHermesAvailable && node.isPairRole
+                          ? "Update Hermes on \(target == .local ? "this Mac" : (runner.status?.head ?? "the head Spark")) to the ring model \(runner.status?.liveRingModel?.served ?? "") on \(runner.hostName("head"))"
+                          : target == .local
                           ? "Update Hermes on this Mac"
                           : "Update Hermes on \(runner.status?.head ?? "the head Spark")")
                 }
