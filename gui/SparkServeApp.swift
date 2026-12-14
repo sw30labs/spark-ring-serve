@@ -384,6 +384,19 @@ enum RingFacts {
             : "This model uses both Sparks and replaces their current models."
     }
 
+    /// Bottom-row Hermes buttons: plain "Use in Hermes" for this Mac, and the head-Spark config named
+    /// by the ring head ("Use in Hermes (sparkone)"), so neither label truncates to "(M…" / "(Sp…)".
+    static let hermesLocalTitle = "Use in Hermes"
+
+    static func hermesSparkTitle(head: String?) -> String {
+        "Use in Hermes (\(head ?? "head Spark"))"
+    }
+
+    /// The ring API (and so Hermes) lives on the head, sparkone.
+    static func hermesHeadNode(_ nodes: [SparkNodeStatus]) -> SparkNodeStatus? {
+        nodes.first(where: { $0.node == "head" })
+    }
+
     static func stopAllTitle(pairTitle: String, ringConfigured: Bool) -> String {
         ringConfigured ? "Stop" : pairTitle
     }
@@ -1784,6 +1797,18 @@ struct MainView: View {
                 }
             }
             HStack(spacing: 12) {
+                if runner.ringConfigured, let head = RingFacts.hermesHeadNode(runner.nodes) {
+                    // Same action and readiness rule as the sparkone card: `use --node head`, Hermes on this Mac.
+                    Button(RingFacts.hermesLocalTitle) {
+                        runner.useInHermes(node: head.node, target: .local)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(runner.isBusy || !head.canUseInHermes)
+                    .accessibilityLabel("Use the ring model on \(head.host) in Hermes on this Mac")
+                    .help(head.canUseInHermes
+                          ? "Update Hermes on this Mac to the ring endpoint on \(head.host)"
+                          : "Available once a ring model is serving on \(head.host)")
+                }
                 Button(RingFacts.stopAllTitle(pairTitle: runner.pairStopTitle, ringConfigured: runner.ringConfigured)) {
                     runner.stop(node: runner.pairStopTarget)
                 }
@@ -2057,9 +2082,10 @@ struct SparkNodePanel: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
-            HStack(spacing: 8) {
+            // Stacked so each label gets the full card width (four ring cards side by side are narrow).
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(HermesTarget.allCases, id: \.self) { target in
-                    Button("Use in \(target.title)") {
+                    Button(target == .local ? RingFacts.hermesLocalTitle : RingFacts.hermesSparkTitle(head: runner.status?.head)) {
                         runner.useInHermes(node: node.node, target: target)
                     }
                     .buttonStyle(.bordered)
@@ -2070,6 +2096,7 @@ struct SparkNodePanel: View {
                           : "Update Hermes on \(runner.status?.head ?? "the head Spark")")
                 }
             }
+            .buttonStyle(.bordered)
             }
             if RingFacts.pairIsRingRank(node, ringOrder: runner.status?.ring_order) {
                 Text("Ring rank \(RingFacts.ringRank(node, ringOrder: runner.status?.ring_order).map(String.init) ?? "?") · joins 4-node launches (--node ring); Hermes uses \(runner.hostName("head")).")
