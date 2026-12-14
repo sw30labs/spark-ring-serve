@@ -47,6 +47,43 @@ let batchEntry = try decoder.decode(ModelEntry.self, from: Data(#"{"id":"pika-h3
 check(batchEntry.batch?.duration_max == 15 && batchEntry.home_node == "worker", "Batch form decodes")
 check(batchEntry.startsOn("worker") && !batchEntry.startsOn("head"), "A home_node card starts only on its home Spark")
 check(sampleModel("x", "X").startsOn("head") && sampleModel("x", "X").startsOn("worker"), "An unpinned card starts on either Spark")
+check(!sampleModel("x", "X").startsOn("sparkthree"), "An unpinned card never starts on a standalone Spark")
+let basaltEntry = try decoder.decode(ModelEntry.self, from: Data(#"{"id":"qwen4-35b-a3b-mxfp8-basalt","label":"Qwen4-35B-A3B MXFP8 (Basalt v0.7.3)","aliases":[],"served_name":"ckpt","ctx":131072,"image":"","notes":"","wrapper":"basalt","hermes_provider":"spark","backend":"basalt","topology":"single","launch":true,"home_host":"sparkthree","home_node":"sparkthree","endpoint":"http://192.168.86.43:8080","standalone":true}"#.utf8))
+check(basaltEntry.startsOn("sparkthree") && !basaltEntry.startsOn("head") && !basaltEntry.startsOn("worker"), "A sparkthree card starts only on sparkthree")
+check(ModelCardFacts.runtimeTitle(wrapper: basaltEntry.wrapper) == "Basalt", "Basalt cards use a Basalt pill, not vLLM")
+check(ModelCardFacts.portTitle(basaltEntry.endpoint!) == ":8080", "Standalone endpoint shows its port")
+let sparkthree = try decoder.decode(SparkNodeStatus.self, from: Data(#"{"node":"sparkthree","host":"sparkthree","url":"http://192.168.86.43:8080","ready":true,"served":"ckpt","model":"qwen4-35b-a3b-mxfp8-basalt","backend":"basalt","runtime":"basalt","allocation_id":"standalone:sparkthree:1","phase":"ready","error":null,"containers":[],"ours_running":true,"port_busy":true,"foreign_served":null,"allocation_hosts":["sparkthree"],"can_use":false,"standalone":true,"ctx":131072,"hostname":"spark-b57a"}"#.utf8))
+check(sparkthree.isStandalone && !sparkthree.sharedModel && !sparkthree.canUseInHermes, "A standalone row that is not usable (can_use false) keeps the Hermes button off")
+let sparkthreeUsable = try decoder.decode(SparkNodeStatus.self, from: Data(#"{"node":"sparkthree","host":"sparkthree","url":"http://192.168.86.43:8080","ready":true,"served":"ckpt","model":"qwen4-35b-a3b-mxfp8-basalt","backend":"basalt","runtime":"basalt","allocation_id":"standalone:sparkthree:1","phase":"ready","error":null,"containers":[],"ours_running":true,"port_busy":true,"foreign_served":null,"allocation_hosts":["sparkthree"],"can_use":true,"standalone":true,"ctx":131072,"hostname":"spark-b57a"}"#.utf8))
+check(sparkthreeUsable.isStandalone && sparkthreeUsable.canUseInHermes, "A ready sparkthree with can_use enables Use in Hermes (Mac)")
+let sparkthreeIdle = try decoder.decode(SparkNodeStatus.self, from: Data(#"{"node":"sparkthree","host":"sparkthree","url":"http://192.168.86.43:8080","ready":false,"served":null,"model":null,"backend":"basalt","runtime":"basalt","allocation_id":null,"phase":"idle","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":["sparkthree"],"can_use":false,"standalone":true}"#.utf8))
+check(!sparkthreeIdle.canUseInHermes, "An idle sparkthree keeps Use in Hermes (Mac) off")
+check(HermesTarget.local.useArguments(node: "sparkthree") == ["use", "--node", "sparkthree", "--hermes-target", "local", "--json"], "sparkthree Hermes button targets Hermes on this Mac")
+check(StandaloneFacts.detail(sparkthree) == "Basalt · ckpt · :8080 · 128k ctx · spark-b57a", "Standalone panel names engine, model, port and context")
+// 4-Spark ring (2026-12-13): sparkfour gets a card, sparkthree keeps its standalone panel only.
+let ringRows: [SparkNodeStatus] = try [
+    #"{"node":"head","host":"sparkone","url":"http://x:8000","ready":false,"served":null,"model":null,"backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":[],"can_use":false}"#, #"{"node":"worker","host":"sparktwo","url":"http://x:8000","ready":false,"served":null,"model":null,"backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":[],"can_use":false}"#, #"{"node":"sparkfour","host":"sparkfour","url":"http://x:8000","ready":false,"served":null,"model":null,"backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":[],"can_use":false,"ring":true,"rank":1,"card":true}"#, #"{"node":"sparkthree-ring","host":"sparkthree","url":"http://x:8000","ready":false,"served":null,"model":null,"backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":[],"can_use":false,"ring":true,"rank":2,"card":false}"#, #"{"node":"sparkthree","host":"sparkthree","url":"http://x:8000","ready":false,"served":null,"model":null,"backend":"basalt","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":["sparkthree"],"can_use":false,"standalone":true}"#,
+].map { try decoder.decode(SparkNodeStatus.self, from: Data($0.utf8)) }
+let ringAll = ringRows
+check(RingFacts.sparkRoles(ringAll) == ["head", "worker", "sparkfour", "sparkthree"], "Four Spark cards: pair, sparkfour, then standalone sparkthree")
+check(RingFacts.panelNodes(ringAll).map(\.node) == ["head", "worker", "sparkfour", "sparkthree"], "sparkthree's ring row folds into its standalone panel")
+check(ringRows[2].isRingMember && ringRows[2].rank == 1 && ringRows[2].hasPanel && !ringRows[3].hasPanel, "Ring rows decode rank and card")
+check(RingFacts.roleTitle("sparkfour", nodes: ringAll) == "Ring rank 1" && RingFacts.roleTitle("head", nodes: ringAll) == "Head"
+      && RingFacts.roleTitle("sparkthree", nodes: ringAll) == "Standalone", "Overview role titles name ring rank")
+check(RingFacts.pairStopTarget(ringAll) == "both", "Idle ring: the pair Stop stays --node both")
+check(RingFacts.stopTarget(ringRows[2]) == "ring", "A ring member Stop uses --node ring (sparkfour is not a stop target on its own)")
+let ringServing: [SparkNodeStatus] = try [
+    #"{"node":"head","host":"sparkone","url":"http://x:8000","ready":true,"served":null,"model":"ds41-exl3","backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":["sparkone","sparkfour","sparkthree","sparktwo"],"can_use":false}"#, #"{"node":"sparkfour","host":"sparkfour","url":"http://x:8000","ready":true,"served":null,"model":"ds41-exl3","backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":["sparkone","sparkfour","sparkthree","sparktwo"],"can_use":false,"ring":true,"rank":1,"card":true}"#,
+].map { try decoder.decode(SparkNodeStatus.self, from: Data($0.utf8)) }
+check(ringServing.allSatisfy(\.spansRing) && RingFacts.pairStopTarget(ringServing) == "ring", "A 4-host allocation stops with --node ring")
+check(RingFacts.stopTarget(ringServing[0]) == "ring" && RingFacts.stopTarget(ringServing[1]) == "ring", "Every ring panel stops the whole ring")
+check(RingFacts.stopTitle("ring") == "Stop all 4 ring Sparks" && RingFacts.stopTitle("both") == "Stop both Sparks", "Stop titles name the scope")
+let pairServing = try decoder.decode(SparkNodeStatus.self, from: Data(#"{"node":"head","host":"sparkone","url":"http://x:8000","ready":true,"served":null,"model":"ds41-exl3","backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":["sparkone","sparktwo"],"can_use":false}"#.utf8))
+check(!pairServing.spansRing && RingFacts.stopTarget(pairServing) == "both", "A TP2 pair allocation still stops with --node both")
+let ringStatus = try decoder.decode(ClusterStatus.self, from: Data(#"{"head":"sparkone","worker":"sparktwo","url":"http://sparkone.local:8000","head_containers":[],"worker_containers":[],"ready":false,"served":null,"foreign_served":null,"ours_running":false,"vllm_running":false,"port_busy":false,"v1_models_raw":"","mode":"none","phase":"stopped","target":null,"yue_workers":[],"ready_workers":0,"total_workers":2,"transition_error":null,"ring_nodes":["sparkfour","sparkthree-ring"],"ring_order":["sparkone","sparkfour","sparkthree","sparktwo"]}"#.utf8))
+check(ringStatus.ring_order?.count == 4 && ringStatus.ring_nodes?.first == "sparkfour", "Status decodes ring order and members")
+check(sampleModel("x", "X").startsOn("head") && !sampleModel("x", "X").startsOn("sparkfour"), "Single-Spark cards never start on a ring member")
+print("4-Spark ring GUI smoke passed.")
 let running = try decoder.decode(BatchJobView.self, from: Data(#"{"id":"20261105-210000","model":"pika-h3-flex","label":"Pika","host":"sparktwo","output":"~/o.mp4","previous":"qwen","launched_at":0,"job":{"phase":"running","started_at":0}}"#.utf8))
 check(BatchFacts.isActive(running), "A running job is active")
 check(BatchFacts.title(running, now: 600) == "Pika: rendering on sparktwo · 10 min", "Running title shows minutes")
@@ -152,6 +189,15 @@ check(ModelCardFacts.contextTitle(ctx: 850_000, backend: "vllm") == "850k ctx", 
 check(ModelCardFacts.contextTitle(ctx: 600_000, backend: "vllm") == "600k ctx", "600k context keeps its label")
 check(ModelCardFacts.sparkTitle(topology: "single") == "1 Spark", "Single-node cards say 1 Spark")
 check(ModelCardFacts.sparkTitle(topology: "distributed") == "2 Sparks", "Two-node cards say 2 Sparks")
+check(ModelCardFacts.sparkTitle(topology: "distributed", nnodes: 4) == "4 Sparks", "Four-node ring cards say 4 Sparks")
+check(ModelCardFacts.sparkTitle(topology: "distributed", nnodes: 2) == "2 Sparks", "Two-node cards with nnodes still say 2 Sparks")
+check(ModelCardFacts.sparkTitle(topology: "macos", nnodes: 1) == "Mac Studio", "Mac cards ignore nnodes")
+check(RingFacts.headerHosts(head: "sparkone", worker: "sparktwo", nodes: ringStatus.nodes ?? ringAll, ringOrder: ringStatus.ring_order) == ["sparkone", "sparktwo", "sparkfour", "sparkthree"], "Header lists all four ring Sparks")
+check(RingFacts.headerHosts(head: "sparkone", worker: "sparktwo", nodes: [], ringOrder: nil) == ["sparkone", "sparktwo"], "Header without a ring stays the pair")
+check(RingFacts.ringRank(ringAll[0], ringOrder: ringStatus.ring_order) == 0 && RingFacts.ringRank(ringAll[1], ringOrder: ringStatus.ring_order) == 3
+      && RingFacts.ringRank(ringAll[2], ringOrder: ringStatus.ring_order) == 1 && RingFacts.ringRank(ringAll[4], ringOrder: ringStatus.ring_order) == 2, "Ring ranks follow cable order: sparkone 0, sparkfour 1, sparkthree 2, sparktwo 3")
+check(RingFacts.pairIsRingRank(ringAll[0], ringOrder: ringStatus.ring_order) && RingFacts.pairIsRingRank(ringAll[1], ringOrder: ringStatus.ring_order)
+      && !RingFacts.pairIsRingRank(ringAll[2], ringOrder: ringStatus.ring_order) && !RingFacts.pairIsRingRank(ringAll[0], ringOrder: nil), "Pair panels are ring ranks only when a ring is configured")
 check(status.nodes?.count == 2, "Two physical host status rows should decode")
 check(snapshot.hosts.count == 2, "Two host telemetry records should decode")
 let telemetry = TelemetryStore(home: nil)

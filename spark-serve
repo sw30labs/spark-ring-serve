@@ -63,6 +63,9 @@ from spark_serve_controller import (
 )
 import spark_serve_freshness as freshness
 import spark_serve_batch as batch
+import spark_serve_standalone as standalone
+import spark_serve_ring as ring
+import spark_serve_mia_ring as mia_ring
 from spark_serve_controller import SERVER_WRAPPERS, read_state
 from spark_serve_nodes import launch_config, node_url, placement
 from spark_serve_nim import validate_nim_plan, nim_docker_argv, parse_nim_primary_node
@@ -129,8 +132,10 @@ def launch_refusal(mid: str, model: dict) -> str | None:
 
 
 def home_host(cfg: dict, model: dict) -> str | None:
-    """Physical Spark a card-only entry lives on (`home_node = "head"|"worker"`)."""
+    """Physical Spark a pinned entry lives on (`home_node = "head"|"worker"|<standalone node>`)."""
     node = model.get("home_node")
+    if standalone.is_standalone(cfg, node):
+        return standalone.host(cfg, node)
     return str(cfg["cluster"].get(node)) if node in ("head", "worker") and cfg["cluster"].get(node) else None
 
 
@@ -205,6 +210,11 @@ def env_pairs(cfg: dict, model: dict) -> list[tuple[str, str]]:
         pairs.append((str(k), str(v)))
     for k, v in (model.get("env") or {}).items():
         pairs.append((str(k), str(v)))
+    # Three or more ranks: ring NCCL overrides, NCCL_ALGO=Ring last (it wins).
+    forced = ring.nccl_overrides(cfg, ring.model_nnodes(cfg, model))
+    if forced:
+        keys = {k for k, _ in forced}
+        pairs = [pair for pair in pairs if pair[0] not in keys] + forced
     return pairs
 
 
@@ -298,7 +308,7 @@ def docker_base(cfg: dict, model: dict, name: str, rank: int = 0) -> list[str]:
             cmd.extend(["--label", f"{key}={value}"])
     if not model.get("skip_default_cache_mount"):
         cache = ((cluster.get("worker_hf_cache_host") or cluster["hf_cache_host"])
-                 if rank == 1 else cluster["hf_cache_host"])
+                 if rank >= 1 else cluster["hf_cache_host"])
         mount = model.get("hf_mount") or "/cache/huggingface"
         # Offline recipes can serve straight from a read-only cache.
         cmd.extend(["-v", f"{cache}:{mount}" + (":ro" if model.get("hf_cache_readonly") else "")])
@@ -324,6 +334,10 @@ def docker_base(cfg: dict, model: dict, name: str, rank: int = 0) -> list[str]:
     for k, v in env_pairs(cfg, model):
         cmd.extend(["-e", f"{k}={v}"])
     host_ip = model.get("host_ip_head") if rank == 0 else model.get("host_ip_worker")
+    ring_launch = cfg.get("_spark_serve_ring")
+    if ring_launch:
+        # Fabric IPs are per-cable on a ring; every rank advertises its LAN IP.
+        host_ip = ring_launch["lan"][rank]
     if host_ip:
         cmd.extend(["-e", f"VLLM_HOST_IP={host_ip}"])
     return cmd
@@ -883,6 +897,13 @@ print(json.dumps([{"name": item["Name"].lstrip("/"), "id": item["Id"],
 
 def endpoint_config(cfg: dict, node: str) -> dict:
     result = copy.deepcopy(cfg)
+    extra = ring.extra_node(cfg, node)
+    if extra:
+        # Ring ranks >= 1 are headless; probing their LAN :port only catches a foreign server.
+        port = int(cfg["cluster"].get("port") or 8000)
+        result["cluster"]["head"] = extra["host"]
+        result["cluster"]["lan_url"] = f"http://{extra['lan'] or extra['host']}:{port}"
+        return result
     result["cluster"]["head"] = cfg["cluster"][node]
     result["cluster"]["lan_url"] = node_url(cfg, node)
     return result
@@ -903,6 +924,10 @@ def _active_client_node(cfg: dict, nodes: list[dict]) -> str | None:
         models = cfg.get("models") or {}
 
         def accepted(item: dict) -> set[str]:
+            if item.get("standalone"):
+                return {str(item.get("url") or "").rstrip("/") + "/v1"}
+            if item.get("ring"):
+                return set()
             urls = {node_url(cfg, item["node"]) + "/v1"}
             pinned = (models.get(item.get("model")) or {}).get("hermes_base_url")
             if item["node"] == "head" and isinstance(pinned, str):
@@ -918,12 +943,19 @@ def _active_client_node(cfg: dict, nodes: list[dict]) -> str | None:
 
 def collect_status(cfg: dict) -> dict:
     cluster = cfg["cluster"]
+    # Standalone Sparks (sparkthree) are probed on their own thread and appended
+    # after the pair's rows; their state never feeds the pair's fields.
+    extra_pool = ThreadPoolExecutor(max_workers=1) if standalone.names(cfg) else None
+    extra_rows = extra_pool.submit(standalone.all_status, cfg) if extra_pool else None
     managed = Controller(cfg, ssh_cmd).status()
     assignments = {item["host"]: item for item in managed.get("nodes", [])}
     nodes = []
 
+    extras = {item["node"]: item for item in ring.extra_nodes(cfg)}
+
     def observe(node):
-        host = cluster[node]
+        extra = extras.get(node)
+        host = extra["host"] if extra else cluster[node]
         scoped = endpoint_config(cfg, node)
         error = None
         try:
@@ -944,8 +976,10 @@ def collect_status(cfg: dict) -> dict:
             mid, model = expected, cfg.get("models", {}).get(expected)
         name = container_name(cfg, model)
         owned = [item for item in containers if item["running"] and item["name"] == name]
+        model_ranks = int((model or {}).get("nnodes") or cluster.get("nnodes") or 2) if model else 1
         allocation = assigned.get("allocation_hosts") or (
-            [cluster["head"], cluster["worker"]] if model and int(model.get("nnodes") or cluster.get("nnodes") or 2) > 1
+            ring.ranked_hosts(cfg, model_ranks) if model_ranks == ring.RING_SIZE and ring.ring(cfg)
+            else [cluster["head"], cluster["worker"]] if model_ranks > 1
             else [host]
         )
         identity_valid = bool(model and owned and error is None)
@@ -985,7 +1019,8 @@ def collect_status(cfg: dict) -> dict:
         wrapper = (model or {}).get("wrapper", "vllm")
         runtime = ("yue" if assigned.get("mode") == "yue" else
                    ("vllm" if wrapper in ("vllm", "dsv4") else wrapper) if model else None)
-        return {"node": node, "host": host, "url": node_url(cfg, node), "ready": valid,
+        row_extra = {"ring": True, "rank": extra["rank"], "card": extra["card"]} if extra else {}
+        return {**row_extra, "node": node, "host": host, "url": scoped["cluster"]["lan_url"], "ready": valid,
                 "served": served, "model": mid, "backend": assigned.get("mode") or "vllm",
                 "runtime": runtime, "allocation_id": assigned.get("allocation_id"),
                 "container_ids": sorted(item["id"] for item in owned if item.get("id")),
@@ -996,8 +1031,8 @@ def collect_status(cfg: dict) -> dict:
                 "v1_models_raw": body, "can_use": valid, "_model": model,
                 "_identity_valid": identity_valid, "_allocation_id": assigned.get("allocation_id")}
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        nodes = list(pool.map(observe, ("head", "worker")))
+    with ThreadPoolExecutor(max_workers=2 + len(extras)) as pool:
+        nodes = list(pool.map(observe, ("head", "worker", *extras)))
     by_host = {item["host"]: item for item in nodes}
     group_readiness = {}
     for item in nodes:
@@ -1025,7 +1060,7 @@ def collect_status(cfg: dict) -> dict:
         item.pop("_model", None)
         item.pop("_identity_valid", None)
         item.pop("_allocation_id", None)
-    head, worker = nodes
+    head, worker = nodes[:2]
     result = {"head": cluster["head"], "worker": cluster["worker"], "url": cluster["lan_url"],
               "head_containers": head["containers"], "worker_containers": worker["containers"],
               "ready": head["ready"], "served": head["served"], "foreign_served": head["foreign_served"],
@@ -1033,10 +1068,20 @@ def collect_status(cfg: dict) -> dict:
               "vllm_running": any(c["running"] for n in nodes for c in n["containers"]),
               "port_busy": head["port_busy"], "v1_models_raw": head["v1_models_raw"], **managed,
               "nodes": nodes, "active_node": _active_client_node(cfg, nodes)}
+    if extras:
+        result["ring_nodes"] = list(extras)
+        result["ring_order"] = ring.ranked_hosts(cfg, ring.RING_SIZE)
+    if mia_ring.cards(cfg):
+        result["mia_ring"] = mia_ring.status_rows(cfg)
     if managed.get("mode") == "yue":
-        result["ready"] = all(item["ready"] for item in nodes)
+        result["ready"] = all(item["ready"] for item in nodes[:2])
         result["served"] = "yue" if result["ready"] else None
         result["url"] = " · ".join(w["url"] for w in managed.get("yue_workers", []) if w.get("ready"))
+    if extra_rows is not None:
+        result["nodes"] = [*nodes, *extra_rows.result()]
+        result["standalone_nodes"] = standalone.names(cfg)
+        result["active_node"] = _active_client_node(cfg, result["nodes"])
+        extra_pool.shutdown(wait=False)
     return result
 
 
@@ -1051,13 +1096,51 @@ def foreign_warning(st: dict) -> str | None:
     return f":8000 serving {who} (not a spark-serve container)"
 
 
-def cmd_stop(cfg: dict, cancel_jobs: bool = False, node: str = "both", json_mode: bool = False) -> None:
+def cmd_stop(cfg: dict, cancel_jobs: bool = False, node: str = "both", json_mode: bool = False,
+             print_cmd: bool = False, model: str | None = None) -> None:
     sink = _Sink(json_mode)
+    if model:
+        mid, entry = resolve_model(cfg, model)
+        try:
+            if not mia_ring.is_mia_ring(entry):
+                raise ControllerError(f"stop --model applies to mia-ring cards only; use --node for {mid}")
+            mia_ring.stop(cfg, mid, entry, _standalone_event(sink, json_mode), print_cmd=print_cmd)
+        except ControllerError as exc:
+            sink.fail(str(exc))
+        if not print_cmd:
+            if json_mode:
+                sink.event("stopped", node="ring", model=mid)
+            else:
+                print(f"stopped {mid} on the ring", flush=True)
+        return
+    if standalone.is_standalone(cfg, node):
+        cmd_standalone_stop(cfg, node, sink, json_mode=json_mode, print_cmd=print_cmd)
+        return
+    if print_cmd:
+        hosts = (ring.ranked_hosts(cfg, ring.RING_SIZE) if node == "ring"
+                 else [cfg["cluster"][role] for role in (("head", "worker") if node == "both" else (node,))])
+        if mia_ring.cards(cfg):
+            print(f"# stop --node {node}: first a running mia-ring recipe (found by its served name, else its "
+                  "container on rank 0) is stopped by its own stop script on all four Sparks; "
+                  "stop --model <id> names one.")
+        if node == "ring":
+            print(f"# stop --node ring: drains and stops spark-serve vLLM ranks on {', '.join(hosts)} "
+                  "through the pair controller; standalone engines (sparkthree Basalt :8080) are not stopped, "
+                  "and a busy standalone GPU fails the idle check.")
+            return
+        print(f"# stop --node {node}: drains and stops spark-serve workloads on {', '.join(hosts)} only "
+              f"through the pair controller; standalone nodes ({', '.join(standalone.names(cfg)) or 'none'}) "
+              "are not contacted.")
+        return
     try:
-        if node not in ("head", "worker", "both"):
-            raise ControllerError("node must be head, worker, or both")
-        hosts = [cfg["cluster"][role] for role in (("head", "worker") if node == "both" else (node,))]
+        if node not in ("head", "worker", "both", "ring"):
+            raise ControllerError("node must be head, worker, both, or ring")
+        hosts = (ring.ranked_hosts(cfg, ring.RING_SIZE) if node == "ring"
+                 else [cfg["cluster"][role] for role in (("head", "worker") if node == "both" else (node,))])
         batch_guard(cfg)
+        if mia_ring.cards(cfg):
+            # A ring recipe holds head and worker too, so any pair-scope stop ends it first.
+            mia_ring.stop_running(cfg, _standalone_event(sink, json_mode))
         Controller(cfg, ssh_cmd, sink.event).switch("none", cancel_jobs=cancel_jobs, hosts=hosts)
     except ControllerError as exc:
         sink.fail(str(exc))
@@ -1074,7 +1157,15 @@ def cmd_list(cfg: dict) -> None:
         aliases = ",".join(m.get("aliases") or [])
         ctx = m.get("max_model_len") or ""
         image = m.get("image") or ""
-        if launch_refusal(mid, m) or (m.get("wrapper") or "vllm") in BATCH_WRAPPERS:
+        if mia_ring.is_mia_ring(m) and not launch_refusal(mid, m):
+            try:
+                plan = mia_ring.spec(cfg, mid, m)
+                image = f"mia-ring {plan['commit'][:12]} on {' -> '.join(plan['hosts'])} {plan['url']}"
+            except ControllerError as exc:
+                image = f"mia-ring (invalid: {exc})"
+        elif standalone.is_standalone_model(cfg, m) and not launch_refusal(mid, m):
+            image = f"{m.get('wrapper')} on {home_host(cfg, m)} {standalone.url(cfg, m['home_node'])}"
+        elif launch_refusal(mid, m) or (m.get("wrapper") or "vllm") in BATCH_WRAPPERS:
             where = home_host(cfg, m)
             kind = "card only: " if launch_refusal(mid, m) else ""
             image = f"{kind}{m.get('wrapper') or 'batch'} job" + (f" on {where}" if where else "") + ", no endpoint"
@@ -1131,6 +1222,15 @@ def cmd_about_json() -> None:
     print(json.dumps(info, indent=2))
 
 
+def _mia_ring_url(cfg: dict, mid: str, model: dict) -> str | None:
+    if not mia_ring.is_mia_ring(model):
+        return None
+    try:
+        return mia_ring.spec(cfg, mid, model)["url"]
+    except ControllerError:
+        return None
+
+
 def cmd_list_json(cfg: dict) -> None:
     out = []
     performance = measured_performance()
@@ -1144,8 +1244,11 @@ def cmd_list_json(cfg: dict) -> None:
             "ctx": int(m.get("max_model_len") or 0),
             "image": m.get("image", ""),
             "notes": m.get("notes", ""),
-            "backend": m["wrapper"] if m.get("wrapper") in ("nim", "tensorfold", *BATCH_WRAPPERS) else "vllm",
+            "backend": m["wrapper"] if m.get("wrapper") in ("nim", "tensorfold", mia_ring.WRAPPER, *BATCH_WRAPPERS,
+                                                           *standalone.STANDALONE_WRAPPERS) else "vllm",
             "topology": "single" if int(m.get("nnodes") or cfg["cluster"]["nnodes"]) == 1 else "distributed",
+            # Spark count for the card badge ("4 Sparks" on the ring recipes), same source as --nnodes.
+            "nnodes": int(m.get("nnodes") or cfg["cluster"]["nnodes"]),
             "wrapper": m.get("wrapper", "vllm"),
             "hermes_provider": m.get("hermes_provider", "spark"),
             "performance": performance.get(mid),
@@ -1160,6 +1263,9 @@ def cmd_list_json(cfg: dict) -> None:
             "batch": batch.form(mid, m),
             "home_host": home_host(cfg, m),
             "home_node": m.get("home_node"),
+            "endpoint": (standalone.url(cfg, m["home_node"]) if standalone.is_standalone_model(cfg, m)
+                         else _mia_ring_url(cfg, mid, m)),
+            "standalone": standalone.is_standalone_model(cfg, m),
             "updated": (dates.get(mid) or {}).get("updated"),
             "updated_source": (dates.get(mid) or {}).get("updated_source"),
         })
@@ -1198,6 +1304,11 @@ def cmd_status(cfg: dict) -> None:
     for worker in st["yue_workers"]:
         if worker.get("ready") or worker.get("busy"):
             print(f"  YuE {worker['host']}: ready={worker['ready']} accepting={worker['accepting']} busy={worker['busy']}")
+    for row in st.get("mia_ring") or []:
+        if row.get("error"):
+            print(f"mia-ring: {row['error']}")
+        else:
+            print(f"ring: serving {row['served']} ({row['model']}, mia-ring) · {row['url']}")
     if st.get("transition_error"):
         print(f"transition: {st['transition_error']}")
 
@@ -1219,7 +1330,8 @@ def pick_log_container(cfg: dict, host: str) -> str:
 
 
 def cmd_logs(cfg: dict, follow: bool, which: str) -> None:
-    host = cfg["cluster"]["head"] if which != "worker" else cfg["cluster"]["worker"]
+    extra = ring.extra_node(cfg, which)
+    host = extra["host"] if extra else cfg["cluster"]["head"] if which != "worker" else cfg["cluster"]["worker"]
     name = pick_log_container(cfg, host)
     flag = "-f --tail 80" if follow else "--tail 120"
     opts = list(cfg["cluster"].get("ssh_opts") or ["-o", "BatchMode=yes"])
@@ -1598,6 +1710,11 @@ def cmd_pull(cfg: dict, name: str, node: str | None = None) -> None:
     refusal = launch_refusal(mid, model)
     if refusal:
         die(refusal)
+    if mia_ring.is_mia_ring(model):
+        if node is not None:
+            die(f"{mid}: the recipe is checked out on rank 0 only; --node does not apply")
+        mia_ring.pull(cfg, mid, model)
+        return
     if (model.get("wrapper") or "vllm") in BATCH_WRAPPERS:
         die(f"{mid}: batch jobs are prepared by hand on their Spark; spark-serve does not download them")
     selected, hosts = placement(cfg, model, node)
@@ -1866,13 +1983,12 @@ def _bring_up(
     if model.get("wrapper") == "nim":
         return _bring_up_nim(cfg, mid, no_hermes, no_wait, sink, print_cmd, generation)
     nnodes = int(model.get("nnodes") or c["nnodes"])
+    rank_hosts = launch_hosts(cfg, nnodes)
     if print_cmd:
-        ranks = [(0, False, "head/rank0")]
-        if nnodes > 1:
-            ranks.append((1, True, "worker/rank1"))
-        for rank, headless, label in ranks:
-            print(f"===== {label} name={container_name(cfg, model)} =====")
-            print(docker_run_script(cfg, model, rank, headless), end="")
+        for rank in range(nnodes):
+            label = ("head" if rank == 0 else "worker" if nnodes == 2 else "ring") + f"/rank{rank}"
+            print(f"===== {label} host={rank_hosts[rank]} name={container_name(cfg, model)} =====")
+            print(docker_run_script(cfg, model, rank, rank > 0), end="")
         return
     sink.event(
         "start",
@@ -1893,22 +2009,24 @@ def _bring_up(
             "(not a docker container we could remove)"
         )
     if model.get("drop_caches", True):
-        hosts = (c["head"],) if nnodes == 1 else (c["worker"], c["head"])
-        for host in hosts:
+        for host in reversed(rank_hosts):
             sink.event("drop_caches", host=host, output=drop_caches(cfg, host))
     monitor = _StartupMonitor(cfg, sink)
     if nnodes > 1:
-        worker_script = docker_run_script(cfg, model, 1, True)
-        if generation:
-            worker_script = guarded_remote_script(generation, worker_script)
-        w = ssh_cmd(cfg, c["worker"], worker_script, check=False)
-        worker_id_known = monitor.remember(c["worker"], 1, w.stdout)
-        if w.returncode != 0:
-            monitor.fail(f"{c['worker']}: worker launch failed: {(w.stderr or w.stdout or '').strip()[-1200:] or f'exit {w.returncode}'}")
-        if not worker_id_known:
-            monitor.fail(f"{c['worker']}: worker launch returned no unambiguous immutable container ID")
-        sink.event("worker_start", host=c["worker"], output=(w.stdout or "").strip())
-        # Give the worker a moment to bind the torch.distributed master port.
+        # Headless ranks first (highest rank first), the API head last.
+        for rank in range(nnodes - 1, 0, -1):
+            host = rank_hosts[rank]
+            worker_script = docker_run_script(cfg, model, rank, True)
+            if generation:
+                worker_script = guarded_remote_script(generation, worker_script)
+            w = ssh_cmd(cfg, host, worker_script, check=False)
+            worker_id_known = monitor.remember(host, rank, w.stdout)
+            if w.returncode != 0:
+                monitor.fail(f"{host}: rank {rank} launch failed: {(w.stderr or w.stdout or '').strip()[-1200:] or f'exit {w.returncode}'}")
+            if not worker_id_known:
+                monitor.fail(f"{host}: rank {rank} launch returned no unambiguous immutable container ID")
+            sink.event("worker_start", host=host, output=(w.stdout or "").strip(), **({"rank": rank} if nnodes > 2 else {}))
+        # Give the workers a moment to bind the torch.distributed master port.
         time.sleep(8)
     else:
         sink.event("worker_start", host=c["worker"], output="skipped (model nnodes=1)")
@@ -1948,6 +2066,19 @@ def _bring_up(
     monitor.fail(f"containers started but {ready_path} did not become ready before the startup timeout")
 
 
+def launch_hosts(cfg: dict, nnodes: int) -> list[str]:
+    """SSH host per rank for this launch: the ring order for 4 ranks, else head(+worker)."""
+    ring_launch = cfg.get("_spark_serve_ring")
+    if ring_launch:
+        if len(ring_launch["hosts"]) != nnodes:
+            raise ControllerError("ring launch host list does not match nnodes")
+        return list(ring_launch["hosts"])
+    c = cfg["cluster"]
+    if nnodes > 2:
+        raise ControllerError(f"nnodes = {nnodes} needs a ring placement (--node ring)")
+    return [c["head"], c["worker"]][:max(nnodes, 1)]
+
+
 def model_ready_timeout(model: dict) -> int:
     value = model.get("ready_timeout", 1500)
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -1973,11 +2104,9 @@ def model_preflight(cfg: dict, mid: str, model: dict, sink: _Sink) -> None:
         raise ControllerError(f"{mid}: preflight_timeout must be an integer from 1 to 3600 seconds")
     c = cfg["cluster"]
     nnodes = int(model.get("nnodes") or c["nnodes"])
-    if nnodes not in (1, 2):
-        raise ControllerError(f"{mid}: preflight supports one or two Spark hosts")
-    hosts = [(0, c["head"])]
-    if nnodes > 1:
-        hosts.append((1, c["worker"]))
+    if nnodes not in (1, 2, ring.RING_SIZE):
+        raise ControllerError(f"{mid}: preflight supports one, two, or four Spark hosts")
+    hosts = list(enumerate(launch_hosts(cfg, nnodes)))
     for rank, host in hosts:
         rank_arguments = arguments
         if model.get("wrapper") == "tensorfold":
@@ -1995,7 +2124,7 @@ def model_preflight(cfg: dict, mid: str, model: dict, sink: _Sink) -> None:
             "-e", "NVIDIA_VISIBLE_DEVICES=void", "-e", "CUDA_VISIBLE_DEVICES=",
         ]
         if not model.get("skip_default_cache_mount"):
-            cache = (c.get("worker_hf_cache_host") or c["hf_cache_host"]) if rank == 1 else c["hf_cache_host"]
+            cache = (c.get("worker_hf_cache_host") or c["hf_cache_host"]) if rank >= 1 else c["hf_cache_host"]
             command.extend(["-v", f"{cache}:{model.get('hf_mount') or '/cache/huggingface'}:ro"])
         for mount in model.get("mounts") or []:
             if not isinstance(mount, dict):
@@ -2222,11 +2351,38 @@ def cmd_up(
     cancel_jobs: bool = False,
     node: str | None = None,
     batch_options: dict | None = None,
+    nnodes: int | None = None,
 ) -> None:
     sink = _Sink(json_mode)
     yue = name.strip().lower() in ("yue", "yue-icl")
     if not yue:
         mid, model = resolve_model(cfg, name)
+        if mia_ring.is_mia_ring(model):
+            cmd_mia_ring_up(cfg, mid, model, node, nnodes, sink, json_mode=json_mode, no_wait=no_wait,
+                            print_cmd=print_cmd)
+            return
+    if nnodes is not None or node == "ring":
+        if yue:
+            sink.fail("YuE runs two replicas; --nnodes/--node ring do not apply")
+        try:
+            mid, _model = resolve_model(cfg, name)
+            wanted = nnodes or ring.RING_SIZE
+            if node == "ring" and wanted != ring.RING_SIZE:
+                raise ControllerError("--node ring launches all four Sparks; use --nnodes 4")
+            # A launch-time override on a copy; models.toml is never rewritten.
+            cfg = ring.apply_nnodes(cfg, mid, wanted)
+            if wanted == ring.RING_SIZE and node in (None, "both"):
+                node = "ring"
+        except ControllerError as exc:
+            sink.fail(str(exc))
+    if not yue:
+        mid, model = resolve_model(cfg, name)
+        # Standalone Sparks (sparkthree) bypass the pair controller entirely:
+        # no batch guard, no drain, no SSH to head or worker.
+        if standalone.is_standalone_model(cfg, model) or standalone.is_standalone(cfg, node):
+            cmd_standalone_up(cfg, mid, model, node, sink, json_mode=json_mode, no_wait=no_wait,
+                              print_cmd=print_cmd)
+            return
         if (model.get("wrapper") or "vllm") in BATCH_WRAPPERS and not launch_refusal(mid, model):
             cmd_batch_up(cfg, mid, model, sink, batch_options or {}, print_cmd=print_cmd, node=node)
             return
@@ -2305,8 +2461,116 @@ def cmd_up(
         sink.fail(str(exc))
 
 
+def cmd_mia_ring_up(cfg: dict, mid: str, model: dict, node: str | None, nnodes: int | None, sink: "_Sink", *,
+                    json_mode: bool, no_wait: bool, print_cmd: bool) -> None:
+    """MiaAI-Lab ring recipe: its own launcher on rank 0, all four Sparks, no pair controller."""
+    try:
+        if node not in (None, "both", "ring"):
+            # The GUI sends --node both for every distributed card; a ring card always takes all four.
+            raise ControllerError(f"{mid} runs on all four ring Sparks; use --node ring or omit --node")
+        if nnodes not in (None, ring.RING_SIZE):
+            raise ControllerError(f"{mid} is a 4-rank ring recipe; --nnodes does not apply")
+        refusal = launch_refusal(mid, model)
+        if refusal:
+            raise ControllerError(refusal)
+        if not print_cmd:
+            batch_guard(cfg)
+        mia_ring.up(cfg, mid, model, _standalone_event(sink, json_mode), wait=not no_wait, print_cmd=print_cmd)
+    except ControllerError as exc:
+        sink.fail(str(exc))
+
+
+def _standalone_event(sink: "_Sink", json_mode: bool):
+    """JSON mode keeps the GUI's event protocol; text mode prints standalone-specific lines."""
+    if json_mode:
+        return sink.event
+
+    def show(name: str, **fields) -> None:
+        if name == "start":
+            print(f"up {fields.get('model')} ({fields.get('label')}) on {fields.get('host')}")
+            print(f"  engine {fields.get('image')}")
+            print(f"  served {fields.get('served')}  ctx {fields.get('ctx')}")
+            print(f"  url    {fields.get('url')}", flush=True)
+        elif name == "waiting":
+            print(f"waiting for {fields.get('ready_path')} loaded=true on {fields.get('host')} …", flush=True)
+        elif name == "poll":
+            print(f"  {fields.get('detail')} ({fields.get('elapsed', 0)}s)…", flush=True)
+        elif name == "ready":
+            print(f"ready: {fields.get('served')} on {fields.get('url')}")
+        elif name == "launched":
+            print(f"launched on {fields.get('host')} (--no-wait)")
+        elif name == "stop":
+            print(f"  stop {fields.get('host')} {fields.get('model')}: {fields.get('output')}", flush=True)
+    return show
+
+
+def cmd_standalone_up(cfg: dict, mid: str, model: dict, node: str | None, sink: "_Sink", *,
+                      json_mode: bool, no_wait: bool, print_cmd: bool) -> None:
+    try:
+        refusal = launch_refusal(mid, model)
+        if refusal:
+            raise ControllerError(refusal)
+        if not standalone.is_standalone_model(cfg, model):
+            raise ControllerError(f"{mid} is not pinned to {node}; only cards with home_node = \"{node}\" "
+                                  f"run there. Nothing was started or stopped.")
+        standalone.up(cfg, mid, model, node, _standalone_event(sink, json_mode),
+                      wait=not no_wait, print_cmd=print_cmd)
+    except ControllerError as exc:
+        sink.fail(str(exc))
+
+
+def cmd_standalone_stop(cfg: dict, node: str, sink: "_Sink", *, json_mode: bool, print_cmd: bool) -> None:
+    try:
+        standalone.stop(cfg, node, _standalone_event(sink, json_mode), print_cmd=print_cmd)
+    except ControllerError as exc:
+        sink.fail(str(exc))
+    if print_cmd:
+        return
+    hosts = [standalone.host(cfg, node)]
+    if json_mode:
+        sink.event("stopped", node=node, hosts=hosts)
+    else:
+        print(f"stopped {', '.join(hosts)}; head and worker untouched", flush=True)
+
+
+def cmd_standalone_use(cfg: dict, node: str, sink: "_Sink", *, hermes_target: str = "local") -> None:
+    """Point Hermes on this Mac at a standalone Spark (sparkthree).
+
+    Probes only that node over HTTP and writes only this Mac's Hermes config:
+    the pair controller, its lock and SSH to head/worker are never used.
+    """
+    try:
+        if hermes_target != "local":
+            raise ControllerError(f"{standalone.host(cfg, node)} can be selected in Hermes on this Mac only; "
+                                  "omit --hermes-target spark. Nothing was changed.")
+        current = standalone.node_status(cfg, node)
+        if not current["ready"] or not current.get("model"):
+            detail = f" ({current['error']})" if current.get("error") else ""
+            raise ControllerError(f"{current['host']}: no verified model endpoint is ready to select{detail}. "
+                                  "Hermes was not changed.")
+        mid = current["model"]
+        model = cfg["models"][mid]
+        provider = str(model.get("hermes_provider") or "")
+        if not provider or provider in ("spark", "spark-worker", "spark-ds4"):
+            raise ControllerError(f"{mid}: hermes_provider must name this Spark's own Hermes provider "
+                                  "(not spark, spark-worker or spark-ds4). Hermes was not changed.")
+        base = standalone.url(cfg, node) + "/v1"
+        label = str(standalone.node_table(cfg, node).get("hermes_label") or f"{current['host']} {model.get('wrapper') or ''}".strip())
+        message, ok = _hermes_patch(cfg, mid, model, False, base_url=base, provider_label=label, move_ds4=False)
+        if not ok:
+            raise ControllerError(message)
+        sink.event("hermes", detail=message)
+        sink.event("selected", node=node, host=current["host"], served=current["served"], url=current["url"],
+                   hermes_target="local", hermes_host=None)
+    except ControllerError as exc:
+        sink.fail(str(exc))
+
+
 def cmd_use(cfg: dict, node: str, json_mode: bool = False, hermes_target: str = "local") -> None:
     sink = _Sink(json_mode)
+    if standalone.is_standalone(cfg, node):
+        cmd_standalone_use(cfg, node, sink, hermes_target=hermes_target)
+        return
     controller = Controller(cfg, ssh_cmd)
     try:
         if hermes_target not in ("local", "spark"):
@@ -2332,7 +2596,23 @@ def cmd_use(cfg: dict, node: str, json_mode: bool = False, hermes_target: str = 
         sink.fail(str(exc))
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _ring_choices() -> tuple[str, ...]:
+    """Ring member node names (sparkfour) for logs; none without [cluster.ring]."""
+    try:
+        return tuple(ring.node_names(load())) if CATALOG.exists() else ()
+    except (SystemExit, Exception):  # noqa: BLE001 - parsing must still work without a catalog
+        return ()
+
+
+def _standalone_choices() -> tuple[str, ...]:
+    """--node names for standalone Sparks in models.toml; none when it is absent or unreadable."""
+    try:
+        return tuple(standalone.names(load())) if CATALOG.exists() else ()
+    except (SystemExit, Exception):  # noqa: BLE001 - parsing must still work without a catalog
+        return ()
+
+
+def build_parser(extra_nodes: tuple[str, ...] = (), ring_nodes: tuple[str, ...] = ()) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="spark-serve",
         description="Manage vLLM cluster recipes and two independent YuE workers.",
@@ -2375,14 +2655,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     stop = sub.add_parser("stop", help="drain and stop managed workloads on the selected Sparks")
     stop.add_argument("--cancel-jobs", action="store_true", help="explicitly cancel active YuE jobs before stopping")
-    stop.add_argument("--node", choices=["head", "worker", "both"], default="both")
+    stop.add_argument("--node", choices=["head", "worker", "both", "ring", *extra_nodes], default="both",
+                      help="both = head + worker only; ring = all four ring Sparks; a standalone node is stopped only when named")
     stop.add_argument("--json", action="store_true", help="emit JSON-line progress")
+    stop.add_argument("--print-cmd", action="store_true", help=argparse.SUPPRESS)
+    stop.add_argument("--model", help="mia-ring card to stop by its own stop script (default: whichever runs)")
     wait = sub.add_parser("wait", help="block until a catalog model answers /v1/models")
     wait.add_argument("--node", choices=["head", "worker"], default="head")
 
-    up = sub.add_parser("up", help="stop current serve, start a catalog model")
+    up = sub.add_parser("up", aliases=["start"], help="stop current serve, start a catalog model")
     up.add_argument("model")
-    up.add_argument("--node", choices=["head", "worker", "both"], help="physical placement; explicit placement preserves Hermes selection")
+    up.add_argument("--node", choices=["head", "worker", "both", "ring", *extra_nodes],
+                    help="physical placement; ring = four Sparks in cable order; explicit placement preserves Hermes selection")
+    up.add_argument("--nnodes", type=int, choices=[2, 4],
+                    help="launch-time rank count for a tensor-parallel card (4 = ring, NCCL_ALGO=Ring)")
     up.add_argument("--cancel-jobs", action="store_true", help="explicitly cancel active YuE jobs before switching modes")
     up.add_argument("--no-hermes", action="store_true", help="do not retarget ~/.hermes/config.yaml")
     up.add_argument("--no-wait", action="store_true", help="do not block on the ready probe")
@@ -2403,14 +2689,14 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("--node", choices=["head", "worker", "both"])
 
     use = sub.add_parser("use", help="select an already-serving Spark in Hermes without restarting anything")
-    use.add_argument("--node", choices=["head", "worker"], required=True)
+    use.add_argument("--node", choices=["head", "worker", *extra_nodes], required=True)
     use.add_argument("--hermes-target", choices=["local", "spark"], default="local",
                      help="Hermes config to update: this Mac (default) or the configured head Spark")
     use.add_argument("--json", action="store_true", help="emit JSON-line progress")
 
     logs = sub.add_parser("logs", help="docker logs on head (or worker)")
     logs.add_argument("-f", "--follow", action="store_true")
-    logs.add_argument("which", nargs="?", default="head", choices=["head", "worker"])
+    logs.add_argument("which", nargs="?", default="head", choices=["head", "worker", *ring_nodes])
 
     reboot = sub.add_parser(
         "reboot",
@@ -2452,7 +2738,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     global _JSON_MODE
-    args = build_parser().parse_args(argv)
+    args = build_parser(_standalone_choices(), _ring_choices()).parse_args(argv)
     if args.cmd in ("watch", "bench"):
         _JSON_MODE = args.cmd == "watch" or args.bench_cmd == "run" or bool(args.json)
     if args.cmd == "about":
@@ -2531,10 +2817,11 @@ def main(argv: list[str] | None = None) -> None:
             die("Benchmark interrupted", 130)
     elif args.cmd == "stop":
         _JSON_MODE = bool(args.json)
-        cmd_stop(cfg, cancel_jobs=args.cancel_jobs, node=args.node, json_mode=args.json)
+        cmd_stop(cfg, cancel_jobs=args.cancel_jobs, node=args.node, json_mode=args.json,
+                 print_cmd=bool(args.print_cmd), model=args.model)
     elif args.cmd == "wait":
         cmd_wait(cfg, node=args.node)
-    elif args.cmd == "up":
+    elif args.cmd in ("up", "start"):
         _JSON_MODE = bool(args.json)
         cmd_up(
             cfg,
@@ -2545,6 +2832,7 @@ def main(argv: list[str] | None = None) -> None:
             print_cmd=bool(args.print_cmd),
             cancel_jobs=args.cancel_jobs,
             node=args.node,
+            nnodes=args.nnodes,
             batch_options={"prompt": args.prompt, "prompt_file": args.prompt_file, "resolution": args.resolution,
                            "duration": args.duration, "aspect": args.aspect, "seed": args.seed},
         )

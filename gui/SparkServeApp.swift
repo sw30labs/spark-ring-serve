@@ -16,6 +16,8 @@ struct ModelEntry: Identifiable, Codable {
     let hermes_provider: String
     let backend: String?
     let topology: String?
+    /// Sparks the recipe launches on (nnodes); nil from older CLIs, then the badge falls back to topology.
+    var nnodes: Int? = nil
     var performance: ModelPerformance? = nil
     var quant: String? = nil
     var quant_bits: Double? = nil
@@ -29,6 +31,9 @@ struct ModelEntry: Identifiable, Codable {
     var launch_note: String? = nil
     var home_host: String? = nil
     var home_node: String? = nil
+    /// Standalone Spark cards (sparkthree): the engine's own API origin, e.g. http://192.168.86.43:8080.
+    var endpoint: String? = nil
+    var standalone: Bool? = nil
     /// Batch entries (ADR 0018): the job options the Run form offers.
     var batch: BatchForm? = nil
     var ranking: ModelRanking? = nil
@@ -45,10 +50,11 @@ struct ModelEntry: Identifiable, Codable {
 }
 
 extension ModelEntry {
-    /// False for the Spark a home_node-pinned card must not start on.
+    /// False for the Spark a home_node-pinned card must not start on. Unpinned cards
+    /// start on the head/worker pair only, never on a standalone Spark.
     func startsOn(_ node: String) -> Bool {
-        guard let home = home_node, home == "head" || home == "worker" else { return true }
-        return node == home
+        if let home = home_node, !home.isEmpty { return node == home }
+        return node == "head" || node == "worker"
     }
 }
 
@@ -313,7 +319,22 @@ struct SparkNodeStatus: Codable, Identifiable {
     let foreign_served: String?
     let allocation_hosts: [String]
     let can_use: Bool?
+    /// Standalone Sparks outside the head/worker pair (sparkthree): own engine, own Start/Stop.
+    var standalone: Bool? = nil
+    var ctx: Int? = nil
+    var hostname: String? = nil
+    /// 4-Spark ring members beyond head/worker (sparkfour): headless ranks of 4-node launches.
+    /// card == false when the Spark already has its own standalone panel (sparkthree).
+    var ring: Bool? = nil
+    var rank: Int? = nil
+    var card: Bool? = nil
 
+    var isStandalone: Bool { standalone == true }
+    var isRingMember: Bool { ring == true }
+    var isPairRole: Bool { node == "head" || node == "worker" }
+    /// One panel per physical Spark: hide a ring row whose host already has a standalone panel.
+    var hasPanel: Bool { !isRingMember || card != false }
+    var spansRing: Bool { backend != "yue" && allocation_hosts.count > 2 }
     var sharedModel: Bool { backend != "yue" && allocation_hosts.count > 1 }
     var canUseInHermes: Bool {
         ready && (can_use ?? (backend == "vllm" && (!sharedModel || node == "head")))
@@ -327,6 +348,67 @@ struct SparkNodeStatus: Codable, Identifiable {
         case "powering_off": return "Shutting down Spark…"
         default: return nil
         }
+    }
+}
+
+/// 4-Spark ring rules for panels, cards and Stop targets (pure, so the smoke test covers them).
+enum RingFacts {
+    /// One entry per physical Spark: the pair, ring members with their own card (sparkfour),
+    /// then standalone Sparks (sparkthree, which is also ring rank 2).
+    static func sparkRoles(_ nodes: [SparkNodeStatus]) -> [String] {
+        ["head", "worker"] + nodes.filter { $0.isRingMember && $0.hasPanel }.map(\.node)
+            + nodes.filter(\.isStandalone).map(\.node)
+    }
+
+    static func panelNodes(_ nodes: [SparkNodeStatus]) -> [SparkNodeStatus] { nodes.filter(\.hasPanel) }
+
+    /// An allocation spanning more than two Sparks is stopped as a ring, never as "both".
+    static func pairStopTarget(_ nodes: [SparkNodeStatus]) -> String {
+        nodes.contains(where: \.spansRing) ? "ring" : "both"
+    }
+
+    static func stopTarget(_ node: SparkNodeStatus) -> String {
+        // A ring member only ever hosts a ring rank; the CLI has no per-member stop.
+        if node.spansRing || node.isRingMember { return "ring" }
+        return node.sharedModel ? "both" : node.node
+    }
+
+    static func stopTitle(_ target: String) -> String {
+        target == "ring" ? "Stop all 4 ring Sparks" : target == "both" ? "Stop both Sparks" : "Stop"
+    }
+
+    /// Header line: every Spark with a card, in card order (the pair, ring members, standalone Sparks).
+    /// Without a ring it stays head + worker (+ standalone Sparks).
+    static func headerHosts(head: String, worker: String, nodes: [SparkNodeStatus], ringOrder: [String]?) -> [String] {
+        guard let ringOrder, !ringOrder.isEmpty else {
+            return [head, worker] + nodes.filter(\.isStandalone).map(\.host)
+        }
+        var hosts: [String] = []
+        for role in sparkRoles(nodes) {
+            let host = nodes.first(where: { $0.node == role })?.host ?? role
+            if !hosts.contains(host) { hosts.append(host) }
+        }
+        return hosts.isEmpty ? [head, worker] : hosts
+    }
+
+    /// Rank of a Spark in the ring (cable order, rank 0 = head); ring rows carry it, head/worker derive it.
+    static func ringRank(_ node: SparkNodeStatus, ringOrder: [String]?) -> Int? {
+        if let rank = node.rank, node.isRingMember { return rank }
+        guard let ringOrder, let index = ringOrder.firstIndex(of: node.host) else { return nil }
+        return index
+    }
+
+    /// Pair panels (sparkone, sparktwo) join 4-node launches too once a ring is configured.
+    static func pairIsRingRank(_ node: SparkNodeStatus, ringOrder: [String]?) -> Bool {
+        node.isPairRole && !(ringOrder ?? []).isEmpty && ringRank(node, ringOrder: ringOrder) != nil
+    }
+
+    static func roleTitle(_ node: String, nodes: [SparkNodeStatus]) -> String {
+        if node == "head" || node == "worker" { return node.capitalized }
+        if let row = nodes.first(where: { $0.node == node && $0.isRingMember }) {
+            return row.rank.map { "Ring rank \($0)" } ?? "Ring"
+        }
+        return "Standalone"
     }
 }
 
@@ -353,6 +435,9 @@ struct ClusterStatus: Codable {
     var nodes: [SparkNodeStatus]? = nil
     var active_node: String? = nil
     var batch: BatchJobView? = nil
+    /// 4-Spark ring: extra member rows and SSH hosts in rank (cable) order.
+    var ring_nodes: [String]? = nil
+    var ring_order: [String]? = nil
 }
 
 enum HermesTarget: String, CaseIterable {
@@ -457,6 +542,25 @@ final class CLIRunner: ObservableObject {
 
     var nodes: [SparkNodeStatus] { status?.nodes ?? [] }
 
+    /// One entry per physical Spark: the pair, ring members with their own card (sparkfour),
+    /// then standalone Sparks (sparkthree, which is also ring rank 2).
+    var sparkRoles: [String] { RingFacts.sparkRoles(nodes) }
+    var standaloneNodes: [SparkNodeStatus] { nodes.filter(\.isStandalone) }
+    /// Status rows that get a control panel (ring rows for sparkthree fold into its standalone panel).
+    var panelNodes: [SparkNodeStatus] { RingFacts.panelNodes(nodes) }
+    var ringConfigured: Bool { !(status?.ring_order ?? []).isEmpty }
+    /// A workload spanning the ring stops with --node ring; otherwise the pair stops with both.
+    var pairStopTarget: String { RingFacts.pairStopTarget(nodes) }
+    var pairStopTitle: String { RingFacts.stopTitle(pairStopTarget) }
+
+    func stopTarget(for node: SparkNodeStatus) -> String { RingFacts.stopTarget(node) }
+
+    func roleTitle(_ node: String) -> String { RingFacts.roleTitle(node, nodes: nodes) }
+
+    func isStandaloneNode(_ node: String) -> Bool {
+        nodes.contains { $0.node == node && $0.isStandalone }
+    }
+
     func canLaunch(_ model: ModelEntry) -> Bool {
         model.launch != false
     }
@@ -519,6 +623,12 @@ final class CLIRunner: ObservableObject {
 
     func hostName(_ node: String) -> String {
         if node == "both" { return "both Sparks" }
+        if node == "ring" {
+            let order = status?.ring_order ?? []
+            return order.isEmpty ? "all 4 ring Sparks" : order.joined(separator: " → ")
+        }
+        if let found = nodes.first(where: { $0.node == node }) { return found.host }
+        if node != "head" && node != "worker" { return node }
         return nodes.first(where: { $0.node == node })?.host
             ?? (node == "worker" ? status?.worker : status?.head)
             ?? (node == "worker" ? "sparktwo" : "sparkone")
@@ -526,7 +636,10 @@ final class CLIRunner: ObservableObject {
 
     func isChanging(_ node: SparkNodeStatus) -> Bool {
         isBusy && activeCommand != "use"
-            && (transitionNode == "both" || transitionNode == node.node)
+            && ((transitionNode == "both" && node.isPairRole)
+                || (transitionNode == "ring" && (node.isPairRole || node.isRingMember
+                                                 || (status?.ring_order ?? []).contains(node.host)))
+                || transitionNode == node.node)
     }
 
     func isServing(_ node: SparkNodeStatus) -> Bool {
@@ -579,7 +692,8 @@ final class CLIRunner: ObservableObject {
 
     var transitionNote: String? {
         guard transitionIsBlocked else { return nil }
-        let target = status?.target == "none" ? "stop" : "switch to \(status?.target ?? "the requested workload")"
+        let target = (status?.target == "none" ? "stop" : "switch to \(status?.target ?? "the requested workload")")
+            + " on \(hostName("head")) + \(hostName("worker"))"
         if yueIsDraining {
             return "The \(target) is blocked while YuE finishes active renders. Retry when they finish."
         }
@@ -639,7 +753,8 @@ final class CLIRunner: ObservableObject {
             return "YuE draining · \(activeYueWorkers.count) active"
         }
         if transitionIsBlocked {
-            return activeYueWorkers.isEmpty ? "Switch blocked" : "YuE rendering · switch blocked"
+            let pair = "\(hostName("head")) + \(hostName("worker"))"
+            return activeYueWorkers.isEmpty ? "\(pair): switch blocked" : "YuE rendering · \(pair) switch blocked"
         }
         if serverNotResponding { return "server not responding" }
         if !nodes.isEmpty {
@@ -648,7 +763,7 @@ final class CLIRunner: ObservableObject {
         }
         if status?.mode == "yue", status?.phase == "ready" {
             let ready = status?.ready_workers ?? 0
-            let total = status?.total_workers ?? 2
+            let total = status?.total_workers ?? status?.yue_workers?.count ?? 2
             return "YuE \(ready)/\(total) ready · \(activeYueWorkers.count) busy"
         }
         if !activeYueWorkers.isEmpty {
@@ -1334,7 +1449,7 @@ struct MenuBarView: View {
 
             Divider()
 
-            ForEach(runner.nodes) { node in
+            ForEach(runner.panelNodes) { node in
                 HStack {
                     Circle().fill(runner.isServing(node) ? Color.green : Color.secondary).frame(width: 7, height: 7)
                     Text(node.host).font(.caption.weight(.medium))
@@ -1355,7 +1470,7 @@ struct MenuBarView: View {
                     .disabled(runner.isBusy)
                 } else {
                     Menu(m.label) {
-                        ForEach(["head", "worker"].filter { runner.startsOn(m, node: $0) }, id: \.self) { node in
+                        ForEach(runner.sparkRoles.filter { runner.startsOn(m, node: $0) }, id: \.self) { node in
                             Button("Start on \(runner.hostName(node))") {
                                 runner.openMainWindow()
                                 runner.startUp(model: m.id, node: node)
@@ -1370,12 +1485,21 @@ struct MenuBarView: View {
 
             Divider()
 
-            Button("Stop both Sparks") {
-                runner.stop()
+            Button(runner.pairStopTitle) {
+                runner.stop(node: runner.pairStopTarget)
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 8)
             .disabled(runner.isBusy)
+
+            ForEach(runner.standaloneNodes) { node in
+                Button("Stop \(node.host)") {
+                    runner.stop(node: node.node)
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 8)
+                .disabled(runner.isBusy || (!node.ours_running && !node.ready))
+            }
 
             Button("Restart Sparks…") {
                 runner.requestReboot()
@@ -1457,7 +1581,7 @@ struct MainView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if !runner.nodes.isEmpty {
                         HStack(alignment: .top, spacing: 12) {
-                            ForEach(runner.nodes) { node in
+                            ForEach(runner.panelNodes) { node in
                                 SparkNodePanel(node: node, selectedModel: selectedEntry)
                                     .environmentObject(runner)
                             }
@@ -1514,7 +1638,8 @@ struct MainView: View {
                 Text("spark-serve")
                     .font(.title2.bold())
                 if let s = runner.status {
-                    Text("\(s.head) + \(s.worker)")
+                    Text(RingFacts.headerHosts(head: s.head, worker: s.worker, nodes: runner.nodes,
+                                           ringOrder: s.ring_order).joined(separator: " + "))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -1637,13 +1762,14 @@ struct MainView: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Text("Selected: \(selectedEntry.label). Use Start on either Spark above.")
+                    Text(selectedEntry.home_node.map { home in "Selected: \(selectedEntry.label). Use Start on \(runner.hostName(home)) above." }
+                         ?? "Selected: \(selectedEntry.label). Use Start on either Spark above.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             HStack(spacing: 12) {
-                Button("Stop both Sparks") { runner.stop(node: "both") }
+                Button(runner.pairStopTitle) { runner.stop(node: runner.pairStopTarget) }
                     .buttonStyle(.bordered)
                     .tint(.red)
                     .disabled(runner.isBusy)
@@ -1812,6 +1938,18 @@ struct SparkNodePanel: View {
         if !runner.startsOn(selectedModel, node: node.node), let home = selectedModel.home_node {
             return "Runs on \(runner.hostName(home)) only"
         }
+        if node.isRingMember {
+            return "Ring rank \(node.rank.map(String.init) ?? "?"): 4-node launches only"
+        }
+        if RingFacts.pairIsRingRank(node, ringOrder: runner.status?.ring_order),
+           runner.requiresBothSparks(selectedModel) {
+            let rank = RingFacts.ringRank(node, ringOrder: runner.status?.ring_order)
+            return "Ring rank \(rank.map(String.init) ?? "?"): 4-node launches only"
+        }
+        if !runner.startsOn(selectedModel, node: node.node) {
+            let pair = runner.sparkRoles.filter { runner.startsOn(selectedModel, node: $0) }.map(runner.hostName)
+            return pair.isEmpty ? "Not started on this Spark" : "Runs on \(pair.joined(separator: " or ")) only"
+        }
         return runner.requiresBothSparks(selectedModel)
             ? "Selected model uses both Sparks" : "Start \(selectedModel.label)"
     }
@@ -1841,7 +1979,17 @@ struct SparkNodePanel: View {
             if serving, let activity = runner.nodeActivity(node) {
                 Text(activity).font(.caption).foregroundStyle(.secondary)
             }
-            if node.sharedModel {
+            if node.isStandalone {
+                Text(StandaloneFacts.detail(node))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            if node.spansRing {
+                Text("Shared across all 4 ring Sparks. Stop the ring before changing one.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if node.sharedModel {
                 Text("Shared across both Sparks. Stop both before changing one.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -1866,12 +2014,32 @@ struct SparkNodePanel: View {
             .buttonStyle(.borderedProminent)
             .disabled(!startEnabled)
             .accessibilityLabel("Start \(selectedModel?.label ?? "selected model") on \(node.host)")
-            Button(node.sharedModel ? "Stop both Sparks" : "Stop") {
-                runner.stop(node: node.sharedModel ? "both" : node.node)
+            let stopTarget = runner.stopTarget(for: node)
+            let stopTitle = RingFacts.stopTitle(stopTarget)
+            Button(stopTitle) {
+                runner.stop(node: stopTarget)
             }
             .buttonStyle(.bordered)
             .disabled(runner.isBusy || (!node.ours_running && !node.ready && node.model == nil))
-            .accessibilityLabel(node.sharedModel ? "Stop both Sparks" : "Stop \(node.host)")
+            .accessibilityLabel(stopTitle == "Stop" ? "Stop \(node.host)" : stopTitle)
+            if node.isStandalone {
+                // Standalone Sparks go to Hermes on this Mac only (use --node sparkthree).
+                Button("Use in \(HermesTarget.local.title)") {
+                    runner.useInHermes(node: node.node, target: .local)
+                }
+                .buttonStyle(.bordered)
+                .disabled(runner.isBusy || !node.canUseInHermes)
+                .accessibilityLabel("Use model on \(node.host) in \(HermesTarget.local.title)")
+                .help("Update Hermes on this Mac to \(node.url)/v1")
+                Text("Own engine; switching sparkone/sparktwo never stops it.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if node.isRingMember {
+                // Headless rank: the API (and Hermes) lives on the head, sparkone.
+                Text("Ring rank \(node.rank.map(String.init) ?? "?") · joins 4-node launches (--node ring); Hermes uses \(runner.hostName("head")).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
             HStack(spacing: 8) {
                 ForEach(HermesTarget.allCases, id: \.self) { target in
                     Button("Use in \(target.title)") {
@@ -1884,6 +2052,12 @@ struct SparkNodePanel: View {
                           ? "Update Hermes on this Mac"
                           : "Update Hermes on \(runner.status?.head ?? "the head Spark")")
                 }
+            }
+            }
+            if RingFacts.pairIsRingRank(node, ringOrder: runner.status?.ring_order) {
+                Text("Ring rank \(RingFacts.ringRank(node, ringOrder: runner.status?.ring_order).map(String.init) ?? "?") · joins 4-node launches (--node ring); Hermes uses \(runner.hostName("head")).")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -1994,6 +2168,20 @@ struct ShutdownSheet: View {
     }
 }
 
+// MARK: - Standalone Sparks
+
+enum StandaloneFacts {
+    /// "Basalt · ckpt · :8080 · 128k ctx" for a standalone Spark's panel.
+    static func detail(_ node: SparkNodeStatus) -> String {
+        var parts = [ModelCardFacts.runtimeTitle(wrapper: node.runtime ?? node.backend ?? "engine")]
+        if let served = node.served { parts.append(served) }
+        parts.append(ModelCardFacts.portTitle(node.url))
+        if let ctx = node.ctx, ctx > 0 { parts.append(ModelCardFacts.contextTitle(ctx: ctx, backend: node.runtime)) }
+        if let name = node.hostname, name != node.host { parts.append(name) }
+        return parts.joined(separator: " · ")
+    }
+}
+
 // MARK: - Model Card
 
 enum ModelCardFacts {
@@ -2010,6 +2198,7 @@ enum ModelCardFacts {
         case "batch": return "Batch CLI"
         case "service": return "llama.cpp · systemd"
         case "splash": return "Splash"
+        case "basalt": return "Basalt"
         default: return wrapper
         }
     }
@@ -2030,11 +2219,21 @@ enum ModelCardFacts {
         return "\(model.label) is a card only: a batch job\(place) with no API endpoint. Spark Serve does not start or stop it.\(note)"
     }
 
+    /// ":8080" from "http://192.168.86.43:8080"; the whole string when it has no port.
+    static func portTitle(_ endpoint: String) -> String {
+        guard let port = URL(string: endpoint)?.port else { return endpoint }
+        return ":\(port)"
+    }
+
     static func outputTitle(_ outputs: [String]) -> String {
         "Makes " + outputs.joined(separator: " + ")
     }
 
-    static func sparkTitle(topology: String?) -> String? {
+    static func sparkTitle(topology: String?, nnodes: Int? = nil) -> String? {
+        // Prefer the recipe's own node count: topology only tells single from "distributed" (2 or 4 Sparks).
+        if topology == "single" || topology == "distributed", let nnodes, nnodes > 0 {
+            return nnodes == 1 ? "1 Spark" : "\(nnodes) Sparks"
+        }
         switch topology {
         case "single": return "1 Spark"
         case "distributed": return "2 Sparks"
@@ -2431,7 +2630,7 @@ struct ModelCard: View {
             }
             Text(model.backend == "yue" ? "Artist Twin song / take queue"
                  : model.launch == false || model.backend == "batch" ? "batch job\(model.home_host.map { " on \($0)" } ?? "") · no endpoint"
-                 : "served: \(model.served_name)")
+                 : "served: \(model.served_name)\(model.endpoint.map { " · \(model.home_host ?? "") \(ModelCardFacts.portTitle($0))" } ?? "")")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
@@ -2456,7 +2655,9 @@ struct ModelCard: View {
             PillFlow(spacing: 6) {
                 InfoPill(text: ModelCardFacts.runtimeTitle(wrapper: model.wrapper),
                          color: ModelCardFacts.runtimeColor(wrapper: model.wrapper))
-                if model.backend != "yue", let sparks = ModelCardFacts.sparkTitle(topology: model.topology) {
+                if model.standalone == true, let home = model.home_host {
+                    InfoPill(text: home, color: ModelCardFacts.sparkColor)
+                } else if model.backend != "yue", let sparks = ModelCardFacts.sparkTitle(topology: model.topology, nnodes: model.nnodes) {
                     InfoPill(text: sparks, color: ModelCardFacts.sparkColor)
                 }
                 if let performance = model.performance,
