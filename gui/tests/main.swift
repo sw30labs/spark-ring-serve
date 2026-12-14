@@ -78,6 +78,11 @@ let ringServing: [SparkNodeStatus] = try [
 check(ringServing.allSatisfy(\.spansRing) && RingFacts.pairStopTarget(ringServing) == "ring", "A 4-host allocation stops with --node ring")
 check(RingFacts.stopTarget(ringServing[0]) == "ring" && RingFacts.stopTarget(ringServing[1]) == "ring", "Every ring panel stops the whole ring")
 check(RingFacts.stopTitle("ring") == "Stop all 4 ring Sparks" && RingFacts.stopTitle("both") == "Stop both Sparks", "Stop titles name the scope")
+check(RingFacts.startAllTitle(ringConfigured: true) == "Start" && RingFacts.startAllTitle(ringConfigured: false) == "Start on both Sparks", "DGX bottom Start is plain on the 4-Spark ring")
+check(RingFacts.stopAllTitle(pairTitle: RingFacts.stopTitle("both"), ringConfigured: true) == "Stop"
+      && RingFacts.stopAllTitle(pairTitle: "Stop all 4 ring Sparks", ringConfigured: true) == "Stop"
+      && RingFacts.stopAllTitle(pairTitle: "Stop both Sparks", ringConfigured: false) == "Stop both Sparks", "DGX bottom Stop is plain on the 4-Spark ring")
+check(RingFacts.startAllDetail(ringConfigured: true) == "This model uses all 4 ring Sparks and replaces their current models.", "DGX start note names all 4 ring Sparks")
 let pairServing = try decoder.decode(SparkNodeStatus.self, from: Data(#"{"node":"head","host":"sparkone","url":"http://x:8000","ready":true,"served":null,"model":"ds41-exl3","backend":"vllm","runtime":"vllm","allocation_id":null,"phase":"stopped","error":null,"containers":[],"ours_running":false,"port_busy":false,"foreign_served":null,"allocation_hosts":["sparkone","sparktwo"],"can_use":false}"#.utf8))
 check(!pairServing.spansRing && RingFacts.stopTarget(pairServing) == "both", "A TP2 pair allocation still stops with --node both")
 let ringStatus = try decoder.decode(ClusterStatus.self, from: Data(#"{"head":"sparkone","worker":"sparktwo","url":"http://sparkone.local:8000","head_containers":[],"worker_containers":[],"ready":false,"served":null,"foreign_served":null,"ours_running":false,"vllm_running":false,"port_busy":false,"v1_models_raw":"","mode":"none","phase":"stopped","target":null,"yue_workers":[],"ready_workers":0,"total_workers":2,"transition_error":null,"ring_nodes":["sparkfour","sparkthree-ring"],"ring_order":["sparkone","sparkfour","sparkthree","sparktwo"]}"#.utf8))

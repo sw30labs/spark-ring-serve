@@ -373,6 +373,21 @@ enum RingFacts {
         return node.sharedModel ? "both" : node.node
     }
 
+    /// DGX bottom controls: every DGX recipe launches and stops all four ring Sparks, so the buttons
+    /// are plain "Start" / "Stop" once a ring is configured. Without a ring the pair wording stays.
+    static func startAllTitle(ringConfigured: Bool) -> String {
+        ringConfigured ? "Start" : "Start on both Sparks"
+    }
+
+    static func startAllDetail(ringConfigured: Bool) -> String {
+        ringConfigured ? "This model uses all 4 ring Sparks and replaces their current models."
+            : "This model uses both Sparks and replaces their current models."
+    }
+
+    static func stopAllTitle(pairTitle: String, ringConfigured: Bool) -> String {
+        ringConfigured ? "Stop" : pairTitle
+    }
+
     static func stopTitle(_ target: String) -> String {
         target == "ring" ? "Stop all 4 ring Sparks" : target == "both" ? "Stop both Sparks" : "Stop"
     }
@@ -1752,12 +1767,12 @@ struct MainView: View {
                         .id(selectedEntry.id)
                 } else if runner.requiresBothSparks(selectedEntry) {
                     HStack {
-                        Button("Start on both Sparks") {
+                        Button(RingFacts.startAllTitle(ringConfigured: runner.ringConfigured)) {
                             runner.startUp(model: selectedEntry.id, node: "both")
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(runner.isBusy)
-                        Text("This model uses both Sparks and replaces their current models.")
+                        Text(RingFacts.startAllDetail(ringConfigured: runner.ringConfigured))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -1769,7 +1784,9 @@ struct MainView: View {
                 }
             }
             HStack(spacing: 12) {
-                Button(runner.pairStopTitle) { runner.stop(node: runner.pairStopTarget) }
+                Button(RingFacts.stopAllTitle(pairTitle: runner.pairStopTitle, ringConfigured: runner.ringConfigured)) {
+                    runner.stop(node: runner.pairStopTarget)
+                }
                     .buttonStyle(.bordered)
                     .tint(.red)
                     .disabled(runner.isBusy)
