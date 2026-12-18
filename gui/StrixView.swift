@@ -388,13 +388,13 @@ final class StrixStore: ObservableObject {
     }
 
     /// Same control as the Spark panels: write the selected ready model into Hermes on this Mac or the head Spark.
-    func useInHermes(_ choice: StrixChoice, target: HermesTarget) {
+    func useInHermes(_ choice: StrixChoice, target: HermesTarget, orca: Bool = false) {
         guard !isBusy, let endpoint = hermesEndpoint(choice),
               let args = hermesArguments(choice, target: target) else { return }
         didReportHermes = false
         pendingHermes = PendingHermes(title: target.title, host: endpoint.host)
         log("  connecting \(target.title) to \(endpoint.host)…")
-        perform("Connecting \(target.title)", args, isStart: false)
+        perform(orca ? "Connecting Orca" : "Connecting \(target.title)", orca ? OrcaFacts.wrap(args) : args, isStart: false)
     }
 
     /// Why a start on this box is not offered, or nil when it is.
@@ -898,6 +898,13 @@ struct StrixView: View {
                       ? "Update Hermes on this Mac"
                       : "Update Hermes on the head Spark")
             }
+            Button(OrcaFacts.title) {
+                store.useInHermes(choice, target: .local, orca: true)
+            }
+            .buttonStyle(.bordered)
+            .disabled(store.isBusy || !ready)
+            .accessibilityLabel("Use \(choice.label) in Orca")
+            .help(OrcaFacts.help(choice.label))
         }
     }
 

@@ -124,7 +124,7 @@ struct OverviewView: View {
                 // No Halos configured -> the Spark column takes the full width.
                 HStack(alignment: .top, spacing: 14) {
                     MachineSection(title: "NVIDIA DGX Spark", systemImage: "desktopcomputer",
-                                   subtitle: ["head", "worker"].map { runner.hostName($0) }.joined(separator: " + "),
+                                   subtitle: runner.sparkRoles.map { runner.hostName($0) }.joined(separator: " + "),
                                    tint: .green) {
                         sparkContent(now: context.date)
                     }
@@ -159,12 +159,12 @@ struct OverviewView: View {
     }
 
     @ViewBuilder private func sparkContent(now: Date) -> some View {
-        // One column per Spark, side by side.
-        LazyVGrid(columns: [GridItem(.flexible(), alignment: .top), GridItem(.flexible(), alignment: .top)],
+        // One column per Spark, side by side (the pair, then standalone Sparks such as sparkthree).
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), alignment: .top), count: max(2, runner.sparkRoles.count)),
                   alignment: .leading, spacing: 12) {
-            ForEach(["head", "worker"], id: \.self) { node in
+            ForEach(runner.sparkRoles, id: \.self) { node in
                 HostResourceCard(
-                    node: node, host: runner.hostName(node),
+                    node: node, host: runner.hostName(node), role: runner.roleTitle(node),
                     sample: telemetry.snapshot?.hosts.first { $0.node == node },
                     telemetry: telemetry, now: now
                 )
@@ -283,6 +283,7 @@ struct TemperaturePill: View {
 private struct HostResourceCard: View {
     let node: String
     let host: String
+    var role: String = "Standalone"
     let sample: HostTelemetry?
     @ObservedObject var telemetry: TelemetryStore
     let now: Date
@@ -303,7 +304,7 @@ private struct HostResourceCard: View {
                 TemperaturePill(celsius: resources?.gpu_temperature_c)
                 ReadingState(state: state)
             }
-            Text("\(node.capitalized) · \(MetricFormat.age(sample?.sampled_at, now: now))")
+            Text("\(role) · \(MetricFormat.age(sample?.sampled_at, now: now))")
                 .font(.caption).foregroundStyle(.secondary)
             HStack(spacing: 18) {
                 resourcePercent("GPU", value: resources?.gpu_utilization_percent, metric: "gpu", color: .green)

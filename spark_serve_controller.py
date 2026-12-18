@@ -267,6 +267,19 @@ def yue_profile(cfg: dict) -> dict:
     }
 
 
+def ring_order(cfg: dict) -> list[str]:
+    """[cluster.ring].order as SSH hosts, or [] without a ring.
+
+    Validation lives in spark_serve_ring (which imports this module); here the
+    controller only needs to know which extra Sparks it owns lifecycle for.
+    """
+    raw = (cfg.get("cluster") or {}).get("ring")
+    order = raw.get("order") if isinstance(raw, dict) else None
+    if not isinstance(order, list):
+        return []
+    return [str(host) for host in order if isinstance(host, str) and host]
+
+
 def yue_catalog_entry() -> dict:
     return {
         "id": "yue",
@@ -317,6 +330,10 @@ class Controller:
         self.emit = emit or (lambda *args, **kwargs: None)
         self.directory = directory or state_dir()
         self.profile = yue_profile(cfg)
+        pair = [worker["host"] for worker in self.profile["workers"]]
+        # Ring members beyond head/worker run vLLM ranks only, never YuE.
+        self.ring_order = ring_order(cfg)
+        self.ring_extra = [host for host in self.ring_order if host not in pair]
         self.state = read_state(self.directory)
         self.operation_generation = None
         self.operation_hosts = None
@@ -326,6 +343,15 @@ class Controller:
         """Lifecycle work is restricted to the current transition's hosts."""
         return [worker for worker in self.profile["workers"]
                 if self.operation_hosts is None or worker["host"] in self.operation_hosts]
+
+    def _all_hosts(self):
+        """Every Spark this controller owns lifecycle for: the YuE pair, then ring members."""
+        return [worker["host"] for worker in self.profile["workers"]] + list(self.ring_extra)
+
+    def _members(self):
+        """Hosts in the current transition (YuE pair and ring members alike)."""
+        return [host for host in self._all_hosts()
+                if self.operation_hosts is None or host in self.operation_hosts]
 
     def _model(self, name):
         key = str(name or "").lower()
@@ -346,11 +372,14 @@ class Controller:
         hosts = [worker["host"] for worker in self.profile["workers"]]
         saved = self.state.get("nodes")
         if isinstance(saved, dict):
-            return {host: copy.deepcopy(saved.get(host) or {
+            result = {host: copy.deepcopy(saved.get(host) or {
                 "mode": "unknown", "model": None, "phase": "unmanaged",
                 "generation": None, "error": "Node ownership has not been recorded",
                 "allocation_hosts": [], "allocation_id": None,
             }) for host in hosts}
+            for host in self.ring_extra:
+                result[host] = copy.deepcopy(saved.get(host) or self._unrecorded_ring_member())
+            return result
         state = self.state
         mode, phase = state.get("mode", "unknown"), state.get("phase", "unmanaged")
         mid, model = self._model(state.get("model") or state.get("target"))
@@ -383,14 +412,27 @@ class Controller:
                 if receipt:
                     record["worker"] = copy.deepcopy(receipt)
             result[host] = record
+        for host in self.ring_extra:
+            result[host] = self._unrecorded_ring_member()
         return result
+
+    @staticmethod
+    def _unrecorded_ring_member() -> dict:
+        """A ring Spark added after the controller last saved state.
+
+        It has never been given a spark-serve allocation, so it reads as idle;
+        selecting it still audits the host live before any change.
+        """
+        return {"mode": "none", "model": None, "phase": "stopped", "generation": None, "error": None,
+                "allocation_hosts": [], "allocation_id": None, "unrecorded": True}
 
     def _save_selected(self, *, _hosts=None, **fields):
         nodes = self.node_states()
-        for worker in self._workers():
-            if _hosts is not None and worker["host"] not in _hosts:
+        for host in self._members():
+            if _hosts is not None and host not in _hosts:
                 continue
-            record = nodes[worker["host"]]
+            record = nodes[host]
+            record.pop("unrecorded", None)
             record.update(copy.deepcopy(fields))
             if (fields.get("phase") == "draining" or fields.get("mode") == "none"
                     or (fields.get("phase") == "starting" and "allocation_id" in fields)):
@@ -410,9 +452,8 @@ class Controller:
 
     def _check_scope(self, hosts):
         """Reject splitting a distributed allocation before any remote mutation."""
-        if len(hosts) == len(self.profile["workers"]):
+        if set(hosts) == set(self._all_hosts()):
             return
-        host = hosts[0]
         nodes = self.node_states()
         for record in nodes.values():
             if (not isinstance(record, dict)
@@ -423,14 +464,22 @@ class Controller:
                 # evidence about whether the peer owns a distributed allocation.
                 raise ControllerError("Node ownership is unknown; select both nodes to reconcile it")
             members = record.get("allocation_hosts") or []
-            if host in members and not set(members).issubset(hosts):
-                raise ControllerError(f"{host}: workload uses both Sparks; select both nodes to stop or replace it")
-        record = nodes[host]
+            for host in hosts:
+                if host in members and not set(members).issubset(hosts):
+                    if len(members) > 2:
+                        raise ControllerError(f"{host}: workload spans the {len(members)}-Spark ring; "
+                                              "use --node ring to stop or replace it")
+                    raise ControllerError(f"{host}: workload uses both Sparks; select both nodes to stop or replace it")
+        # Inspect every selected node, and only those. An offline unrelated peer
+        # must not prevent a local change. Labels recover allocations after lost state.
+        for host in hosts:
+            self._check_host_scope(host, hosts, nodes[host])
+
+    def _check_host_scope(self, host, hosts, record):
+        solo = len(hosts) == 1
         known_solo = (record.get("mode") == "vllm"
                       and record.get("allocation_hosts") == [host]
                       and self._model(record.get("model"))[1] is not None)
-        # Inspect only the selected node. An offline unrelated peer must not
-        # prevent a local change. Labels recover allocations after lost state.
         for container in self.audit(host)["containers"]:
             if container["name"] not in self._owned_vllm_names():
                 continue
@@ -438,8 +487,12 @@ class Controller:
             members = labels.get("ai.spark-serve.hosts")
             command = " ".join(container.get("command") or [])
             ranks = re.search(r"--nnodes(?:=|\s+)(\d+)", command)
-            if (ranks and int(ranks.group(1)) > 1) or "--headless" in command:
+            distributed = (ranks and int(ranks.group(1)) > 1) or "--headless" in command
+            if solo and distributed:
                 raise ControllerError(f"{host}: container is a distributed rank; select both nodes to reconcile it")
+            if ranks and int(ranks.group(1)) > len(hosts):
+                raise ControllerError(f"{host}: container is a {ranks.group(1)}-rank allocation; "
+                                      "use --node ring to reconcile it")
             if members is not None:
                 try:
                     members = json.loads(members)
@@ -448,8 +501,11 @@ class Controller:
                 except (ValueError, TypeError):
                     valid = False
                 if not valid or not set(members).issubset(hosts):
+                    if valid and len(members) > 2:
+                        raise ControllerError(f"{host}: container belongs to a {len(members)}-Spark ring allocation; "
+                                              "use --node ring to reconcile it")
                     raise ControllerError(f"{host}: container allocation requires both nodes or is unknown; select both nodes to reconcile it")
-            elif not known_solo:
+            elif solo and not known_solo:
                 raise ControllerError(f"{host}: untracked container may be a distributed rank; select both nodes to reconcile it")
 
     @contextlib.contextmanager
@@ -568,10 +624,10 @@ raise SystemExit(p.returncode)
 
     def fence_nodes(self, generation: str):
         errors = []
-        for worker in self._workers():
+        for host in self._members():
             try:
                 self.remote(
-                    worker["host"],
+                    host,
                     guarded_remote_script(generation, fence=True),
                     fenced=False,
                 )
@@ -672,8 +728,7 @@ print(json.dumps({"listening_ports": sorted(listening), "containers": [{"id": c[
     def stop_vllm(self):
         """Only exact catalog-owned IDs; do not kill arbitrary :8000 occupants."""
         names = self._owned_vllm_names()
-        for worker in self._workers():
-            host = worker["host"]
+        for host in self._members():
             before = self.audit(host)
             ids = [c["id"] for c in before["containers"] if c["name"] in names]
             if ids:
@@ -692,8 +747,8 @@ print(json.dumps({"listening_ports": sorted(listening), "containers": [{"id": c[
             )
 
     def verify_idle(self):
-        for worker in self._workers():
-            self._verify_host_idle(worker["host"])
+        for host in self._members():
+            self._verify_host_idle(host)
 
     def _verify_host_idle(self, host: str):
         audit = self.audit(host)
@@ -881,13 +936,17 @@ print(json.dumps({"listening_ports": sorted(listening), "containers": [{"id": c[
 
     def switch(self, target: str, start_vllm=None, *, cancel_jobs=False, no_wait=False, after_idle=None, hosts=None):
         configured = [worker["host"] for worker in self.profile["workers"]]
+        everyone = self._all_hosts()
         if hosts is None:
             selected = configured
         elif (not isinstance(hosts, list) or not hosts or len(set(hosts)) != len(hosts)
-              or any(host not in configured for host in hosts)):
+              or any(host not in everyone for host in hosts)):
             raise ControllerError("Select one configured Spark host or both nodes")
+        elif len(hosts) > 2 and self.ring_order:
+            # Rank order is cable order; any other order needs a missing diagonal.
+            selected = [host for host in self.ring_order if host in hosts]
         else:
-            selected = [host for host in configured if host in hosts]
+            selected = [host for host in everyone if host in hosts]
         if target == "yue" and selected != configured:
             raise ControllerError("Starting YuE currently requires both nodes; select both Sparks")
         mid, model = self._model(target)
@@ -900,7 +959,13 @@ print(json.dumps({"listening_ports": sorted(listening), "containers": [{"id": c[
                                   "the current workload was not changed")
         nnodes = int((model or {}).get("nnodes") or self.cfg["cluster"].get("nnodes") or 1)
         if model is not None and nnodes > len(selected):
+            if nnodes > 2:
+                raise ControllerError(f"{mid} requires all {nnodes} ring Sparks; use --node ring")
             raise ControllerError(f"{mid} requires both nodes; select both Sparks")
+        if model is not None and nnodes > 2 and selected != self.ring_order:
+            raise ControllerError(f"{mid}: {nnodes} ranks must run on the ring in cable order; use --node ring")
+        if model is not None and 1 < nnodes < len(selected):
+            raise ControllerError(f"{mid} uses {nnodes} Sparks; stop the ring first, then select both nodes")
         launch_hosts = selected[:1] if model is not None and nnodes == 1 else selected
         with self.lock():
             self._check_scope(selected)

@@ -24,6 +24,9 @@ from pathlib import Path
 from collections import Counter
 from urllib.parse import urlsplit
 
+import spark_serve_standalone as standalone
+import spark_serve_ring as ring
+
 
 RESOURCE_KEYS = (
     "cpu_percent", "memory_used_bytes", "memory_total_bytes", "swap_used_bytes",
@@ -378,11 +381,19 @@ class StatusCommand:
 
 class HostCollector:
     def __init__(self, cfg, node, interval):
-        self.node, self.host, self.interval = node, cfg["cluster"][node], interval
-        opts = list(cfg["cluster"].get("ssh_opts") or ["-o", "BatchMode=yes"])
-        self.command = ["ssh", *opts, "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5",
-                        "-o", "ServerAliveCountMax=2", self.host,
-                        "python3 -u -c " + shlex.quote(_remote_program(interval))]
+        program = "python3 -u -c " + shlex.quote(_remote_program(interval))
+        if standalone.is_standalone(cfg, node):
+            # Standalone Sparks use their own pinned SSH target (BatchMode, no host-key bypass).
+            self.node, self.host, self.interval = node, standalone.host(cfg, node), interval
+            self.command = [*standalone.ssh_argv(cfg, node, ["-o", "ServerAliveInterval=5",
+                                                             "-o", "ServerAliveCountMax=2"]), program]
+        else:
+            extra = ring.extra_node(cfg, node)
+            # Ring members (sparkfour) use the pair's SSH options and their own alias.
+            self.node, self.host, self.interval = node, extra["host"] if extra else cfg["cluster"][node], interval
+            opts = list(cfg["cluster"].get("ssh_opts") or ["-o", "BatchMode=yes"])
+            self.command = ["ssh", *opts, "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5",
+                            "-o", "ServerAliveCountMax=2", self.host, program]
         self.done, self.lock = threading.Event(), threading.Lock()
         self.latest, self.received_at, self.sampled_at, self.error = None, None, None, None
         self.connected = False
@@ -563,6 +574,14 @@ class AllocationCollector:
                     "error": self.error, "metrics": dict(self.metrics)}
 
 
+def ring_card_nodes(cfg):
+    """Ring members that get their own card; sparkthree is already sampled as a standalone node."""
+    try:
+        return [item["node"] for item in ring.extra_nodes(cfg) if item["card"]]
+    except Exception:  # noqa: BLE001 - a bad [cluster.ring] must not stop pair telemetry
+        return []
+
+
 class Monitor:
     """Independent host collectors and one scrape worker per logical allocation."""
 
@@ -571,7 +590,8 @@ class Monitor:
         if not math.isfinite(interval) or interval < 0.25:
             raise ValueError("monitor interval must be finite and at least 0.25 seconds")
         self.interval, self.status_fn, self.cfg = interval, status_fn or StatusCommand(), cfg
-        self.hosts = [host_factory(cfg, node, interval) for node in ("head", "worker")]
+        self.hosts = [host_factory(cfg, node, interval)
+                      for node in ("head", "worker", *ring_card_nodes(cfg), *standalone.names(cfg))]
         self.allocation_factory, self.allocations = allocation_factory, {}
         self.done, self.lock = threading.Event(), threading.Lock()
         self.status, self.status_at, self.status_error = {}, None, None

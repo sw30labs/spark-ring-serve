@@ -52,6 +52,7 @@ import tomllib
 from spark_serve_ranking import modalities, score_models
 from spark_serve_macos import add_parser as macos_add_parser, main as macos_main
 from spark_serve_macmini import add_parser as macmini_add_parser, main as macmini_main
+from spark_serve_orca import add_parser as orca_add_parser, run as orca_run
 from spark_serve_strix import add_parser as strix_add_parser, main as strix_main
 from spark_serve_controller import (
     Controller,
@@ -2792,6 +2793,7 @@ def build_parser(extra_nodes: tuple[str, ...] = (), ring_nodes: tuple[str, ...] 
     strix_add_parser(sub)
     macos_add_parser(sub)
     macmini_add_parser(sub)
+    orca_add_parser(sub)
     return p
 
 
@@ -2803,6 +2805,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.cmd == "about":
         cmd_about_json()
         return
+    if args.cmd == "orca":
+        sys.exit(orca_run(args))
     cfg = load()
     if args.cmd == "strix":
         performance = measured_performance()

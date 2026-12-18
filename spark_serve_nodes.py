@@ -42,16 +42,30 @@ def node_url(cfg: dict, node: str) -> str:
 
 
 def placement(cfg: dict, model: dict | None, node: str | None = None) -> tuple[str, list[str]]:
-    """Resolve a model's required nodes; a solo recipe never becomes TP2."""
+    """Resolve a model's required nodes; a solo recipe never becomes TP2.
+
+    Four ranks run only on the 4-Spark ring, in cable order (--node ring).
+    """
+    import spark_serve_ring as ring
+
     cluster = cfg["cluster"]
     if cluster["head"] == cluster["worker"]:
         raise ControllerError("independent Sparks require two distinct SSH hosts")
     nnodes = 2 if model is None else int(model.get("nnodes") or cluster.get("nnodes") or 2)
-    if nnodes not in (1, 2):
-        raise ControllerError("Spark Serve supports recipes using one or two nodes")
+    if nnodes not in (1, 2, ring.RING_SIZE):
+        if nnodes == 3:
+            ring.ranked_hosts(cfg, nnodes)
+        raise ControllerError("Spark Serve supports recipes using one, two, or four nodes")
+    if nnodes == ring.RING_SIZE or node == "ring":
+        if model is not None and nnodes != ring.RING_SIZE:
+            raise ControllerError("--node ring launches all four Sparks; this recipe uses "
+                                  f"{nnodes} node{'s' if nnodes != 1 else ''} (try --nnodes 4)")
+        if node not in (None, "ring"):
+            raise ControllerError("this recipe needs all four ring Sparks; use --node ring")
+        return "ring", ring.ranked_hosts(cfg, ring.RING_SIZE)
     selected = node or ("head" if nnodes == 1 else "both")
     if selected not in ("head", "worker", "both"):
-        raise ControllerError("node must be head, worker, or both")
+        raise ControllerError("node must be head, worker, both, or ring")
     if nnodes == 2 and selected != "both":
         raise ControllerError("this recipe needs both Sparks; use --node both")
     if nnodes == 1 and selected == "both":
@@ -88,4 +102,19 @@ def launch_config(cfg: dict, mid: str, node: str | None = None) -> dict:
         model["hermes_provider"] = str(model.get("hermes_provider") or "spark") + "-worker"
     elif selected == "head":
         cluster["lan_url"] = node_url(cfg, "head")
+    elif selected == "ring":
+        import spark_serve_ring as ring
+
+        spec = ring.ring(cfg)
+        missing = [host for host in hosts if not spec["lan"].get(host)]
+        if missing:
+            raise ControllerError(f"cluster.ring.lan has no LAN address for {', '.join(missing)}")
+        # Fabric subnets are per cable on a switchless ring, so the rendezvous
+        # and every rank's advertised address use the LAN every Spark reaches.
+        result["_spark_serve_ring"] = {"hosts": list(hosts), "lan": [spec["lan"][host] for host in hosts],
+                                       "master_addr": spec["master_addr"]}
+        cluster["master_addr"] = spec["master_addr"]
+        cluster["nnodes"] = len(hosts)
+        model["master_addr"] = spec["master_addr"]
+        model["nnodes"] = len(hosts)
     return result

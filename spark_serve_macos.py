@@ -233,7 +233,7 @@ def _check_ports(cfg: dict) -> None:
         if requires_draft(model) and not model.get("draft_model"):
             raise MacOSError(f"[macos.models.{mid}] needs draft_model (or speculative = \"mtp-builtin\")")
         fmt = model.get("format")
-        if fmt not in ("mlx", "gguf"):
+        if fmt not in ("mlx", "gguf") and not (fmt == "tfq" and not launchable_splash(model)):
             raise MacOSError(f"[macos.models.{mid}] format must be mlx or gguf")
 
 

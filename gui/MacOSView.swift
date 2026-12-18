@@ -282,12 +282,13 @@ class MacOSStore: ObservableObject {
     }
 
     /// Same control as the Strix panels: write the selected ready model into Hermes on this Mac or the head Spark.
-    func useInHermes(_ id: String, target: HermesTarget) {
+    func useInHermes(_ id: String, target: HermesTarget, orca: Bool = false) {
         guard !isBusy, let server = server(id), hermesArguments(id, target: target) != nil else { return }
         didReportHermes = false
         pendingHermes = PendingHermes(title: target.title, host: server.host)
         log("  connecting \(target.title) to \(server.host)…")
-        perform("Connecting \(target.title)", [section, "use", id, "--hermes-target", target.rawValue, "--json"], isStart: false)
+        let useArgs = [section, "use", id, "--hermes-target", target.rawValue, "--json"]
+        perform(orca ? "Connecting Orca" : "Connecting \(target.title)", orca ? OrcaFacts.wrap(useArgs) : useArgs, isStart: false)
     }
 
     func showLogs(_ id: String) {
@@ -673,6 +674,11 @@ struct MacOSView: View {
                           ? (server.error ?? "This port is busy with another model")
                           : (target == .local ? "Update Hermes on this Mac" : "Update Hermes on the head Spark"))
             }
+            Button(OrcaFacts.title) { store.useInHermes(server.id, target: .local, orca: true) }
+                .buttonStyle(.bordered)
+                .disabled(store.isBusy || store.hermesArguments(server.id, target: .local) == nil)
+                .accessibilityLabel("Use \(server.label) in Orca")
+                .help(OrcaFacts.help(server.label))
         }
     }
 

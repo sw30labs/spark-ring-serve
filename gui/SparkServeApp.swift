@@ -985,7 +985,7 @@ final class CLIRunner: ObservableObject {
         return node.isPairRole && ringHermesAvailable
     }
 
-    func useInHermes(node: String, target: HermesTarget = .local) {
+    func useInHermes(node: String, target: HermesTarget = .local, orca: Bool = false) {
         guard !isBusy, let row = nodes.first(where: { $0.node == node }), canUseInHermes(row) else { return }
         activeCommand = "use"
         transitionNode = node
@@ -993,7 +993,7 @@ final class CLIRunner: ObservableObject {
         bootState = .idle
         lineBuf = Data()
         didReportHermesSelection = false
-        let process = makeProcess(target.useArguments(node: node))
+        let process = makeProcess(orca ? OrcaFacts.wrap(target.useArguments(node: node)) : target.useArguments(node: node))
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -1779,7 +1779,8 @@ struct MainView: View {
                         model: model,
                         isSelected: selectedModel == model.id,
                         isCurrent: runner.servingModelIDs.contains(model.id),
-                        showNotes: showNotes
+                        showNotes: showNotes,
+                        showJoule: true
                     )
                 }
                 .buttonStyle(.plain)
@@ -1840,6 +1841,13 @@ struct MainView: View {
                           : head.canUseInHermes
                           ? "Update Hermes on this Mac to the model serving on \(head.host)"
                           : "Available once a ring model is serving on \(head.host)")
+                    Button(OrcaFacts.title) {
+                        runner.useInHermes(node: head.node, target: .local, orca: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(runner.isBusy || !runner.canUseInHermes(head))
+                    .accessibilityLabel("Use the ring model on \(head.host) in Orca")
+                    .help(OrcaFacts.help("the model on \(head.host)"))
                 }
                 Button(RingFacts.stopAllTitle(pairTitle: runner.pairStopTitle, ringConfigured: runner.ringConfigured)) {
                     runner.stop(node: runner.pairStopTarget)
@@ -2105,6 +2113,13 @@ struct SparkNodePanel: View {
                 .disabled(runner.isBusy || !node.canUseInHermes)
                 .accessibilityLabel("Use model on \(node.host) in \(HermesTarget.local.title)")
                 .help("Update Hermes on this Mac to \(node.url)/v1")
+                Button(OrcaFacts.title) {
+                    runner.useInHermes(node: node.node, target: .local, orca: true)
+                }
+                .buttonStyle(.bordered)
+                .disabled(runner.isBusy || !node.canUseInHermes)
+                .accessibilityLabel("Use model on \(node.host) in Orca")
+                .help(OrcaFacts.help("\(node.url)/v1"))
                 Text("Own engine; switching sparkone/sparktwo never stops it.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -2129,6 +2144,12 @@ struct SparkNodePanel: View {
                           ? "Update Hermes on this Mac"
                           : "Update Hermes on \(runner.status?.head ?? "the head Spark")")
                 }
+                Button(OrcaFacts.title) {
+                    runner.useInHermes(node: node.node, target: .local, orca: true)
+                }
+                .disabled(runner.isBusy || !runner.canUseInHermes(node))
+                .accessibilityLabel("Use model on \(node.host) in Orca")
+                .help(OrcaFacts.help("the model on \(node.host)"))
             }
             .buttonStyle(.bordered)
             }
@@ -2554,7 +2575,7 @@ enum JouleFacts {
         guard let p, let tpj = tokensPerJoule(p), let w = p.watts else {
             return cardOnly
                 ? "No power measurement: this card is not served by Splash, so decode tok/s was never captured against a power log."
-                : "No power measurement yet. Tokens per joule is decode tok/s divided by the mean package power during the decode run."
+                : "No power measurement yet. Tokens per joule is decode tok/s divided by the mean power during the decode run (Mac cards: package power; DGX ring cards: summed GPU power.draw of the four Sparks)."
         }
         var parts = [String(format: "%.2f tokens per joule = decode tok/s ÷ %.1f W mean power during the decode run", tpj, w)]
         parts.append("measured \(p.power_measured_at ?? p.measured_at)")
