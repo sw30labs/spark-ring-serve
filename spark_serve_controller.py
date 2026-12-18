@@ -164,7 +164,7 @@ with (root / "node.lock").open("a+") as lock:
 
 def state_dir() -> Path:
     return Path(
-        os.environ.get("SPARK_SERVE_STATE_DIR", "~/.local/state/spark-serve")
+        os.environ.get("SPARK_RING_SERVE_STATE_DIR") or os.environ.get("SPARK_SERVE_STATE_DIR", "~/.local/state/spark-ring-serve")
     ).expanduser()
 
 

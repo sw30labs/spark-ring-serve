@@ -1,4 +1,9 @@
-# spark-serve
+<p align="right"><img src="docs/aineko.svg" alt="" width="56" /></p>
+
+# spark-ring-serve
+
+> Clean fork of spark-serve for the **5-node hybrid RoCE v2 ring** (4 × NVIDIA DGX Spark + Mac Studio M3 Ultra over MCDMA), keeping spark-serve uncontaminated.
+> Builds its own isolated macOS app (gui/SparkRingServeApp.app, bundle ID local.sparkringserve.app), CLI entry (./spark-ring-serve), and state directory (~/.local/state/spark-ring-serve), and adds the **5-Node Ring** tab with a bridge link to spark-ring (http://192.168.86.36:8790). See [ADR 0022](docs/adr/0022-fork-spark-ring-serve.md).
 
 Mac CLI + SwiftUI helper for catalogued vLLM, NVIDIA NIM and TensorFold models,
 plus independent YuE song workers on a two-node [NVIDIA DGX Spark](https://www.nvidia.com/en-us/products/workstations/dgx-spark/)

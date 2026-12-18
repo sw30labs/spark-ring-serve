@@ -510,11 +510,15 @@ enum BootState {
 
 enum SparkServePaths {
     static func home() -> URL? {
-        if let env = ProcessInfo.processInfo.environment["SPARK_SERVE_HOME"], !env.isEmpty {
-            return URL(fileURLWithPath: env)
+        for envKey in ["SPARK_RING_SERVE_HOME", "SPARK_SERVE_HOME"] {
+            if let env = ProcessInfo.processInfo.environment[envKey], !env.isEmpty {
+                return URL(fileURLWithPath: env)
+            }
         }
-        if let plist = Bundle.main.object(forInfoDictionaryKey: "SparkServeHome") as? String, !plist.isEmpty {
-            return URL(fileURLWithPath: plist)
+        for plistKey in ["SparkRingServeHome", "SparkServeHome"] {
+            if let plist = Bundle.main.object(forInfoDictionaryKey: plistKey) as? String, !plist.isEmpty {
+                return URL(fileURLWithPath: plist)
+            }
         }
         var url = Bundle.main.bundleURL
         for _ in 0..<8 {
@@ -1118,7 +1122,7 @@ final class CLIRunner: ObservableObject {
 
     func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        if let window = NSApplication.shared.windows.first(where: { $0.title == "spark-serve" }) {
+        if let window = NSApplication.shared.windows.first(where: { $0.title == "spark-ring-serve" }) {
             window.makeKeyAndOrderFront(nil)
         }
     }
@@ -1427,7 +1431,7 @@ struct SparkServeApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     var body: some Scene {
-        Window("spark-serve", id: "main") {
+        Window("spark-ring-serve", id: "main") {
             MainView()
                 .environmentObject(runner)
                 .environmentObject(strix)
@@ -1620,6 +1624,7 @@ struct MainView: View {
             Picker("Workspace", selection: $selectedTab) {
                 Text("Overview").tag("overview")
                 Text("NVIDIA DGX Spark").tag("models")
+                Text("5-Node Ring").tag("ring5")
                 Text("AMD Strix Halo").tag("strix")
                 Text("Mac-Studio").tag("macos")
                 Text("Mac-mini").tag("macmini")
@@ -1628,6 +1633,8 @@ struct MainView: View {
             Divider()
             if selectedTab == "overview" {
                 OverviewView(telemetry: runner.telemetry, strix: strix)
+            } else if selectedTab == "ring5" {
+                Ring5View()
             } else if selectedTab == "strix" {
                 StrixView(store: strix)
             } else if selectedTab == "macos" {
@@ -1693,7 +1700,7 @@ struct MainView: View {
     private var header: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text("spark-serve")
+                Text("spark-ring-serve")
                     .font(.title2.bold())
                 if let s = runner.status {
                     Text(RingFacts.headerHosts(head: s.head, worker: s.worker, nodes: runner.nodes,

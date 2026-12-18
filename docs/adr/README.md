@@ -27,6 +27,7 @@ Dates below are record dates, not reconstructed approval dates. All are accepted
 | [0019](0019-strix-always-on-services.md) | Show always-on Strix services (systemd, outside halo-ctl) and leave their box alone |
 | [0020](0020-macos-splash-tab.md) | Serve this Mac Studio's Splash models on their own ports and never touch oMLX on :8000 |
 | [0021](0021-flint-nvfp4-single-spark.md) | Prepare Flint from the official NVFP4 GGUF on one Spark (filed as 0016 on 2026-10-25; renumbered 2026-11-29) |
+| [0022](0022-fork-spark-ring-serve.md) | Fork spark-serve into spark-ring-serve with isolated app/state and 5-Node Ring tab |
 
 Keep ADRs short: context, decision, trade-off, evidence. Amend clarifications in
 place. For a changed decision, add a new numbered ADR and link the superseded

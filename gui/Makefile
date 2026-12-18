@@ -1,6 +1,6 @@
 # Build the native spark-serve macOS app with CommandLineTools only (no Xcode).
-APP     := gui/SparkServeApp.app
-BIN     := SparkServeApp
+APP     := gui/SparkRingServeApp.app
+BIN     := SparkRingServeApp
 TARGET  := arm64-apple-macosx13.0
 GUI_FIXTURE ?= gui/tests/fixtures.json
 
@@ -21,7 +21,7 @@ all:
 	echo "    run:  open $(APP)"
 
 clean:
-	rm -rf gui/SparkServeApp.app
+	rm -rf gui/SparkRingServeApp.app gui/SparkServeApp.app
 
 smoke:
 	@set -e; cd "$(dir $(lastword $(MAKEFILE_LIST)))"/.. ; \

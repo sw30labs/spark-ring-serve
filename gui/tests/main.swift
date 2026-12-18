@@ -418,3 +418,13 @@ soloStore.apply(try soloSite(inkling, #"["halogen-inkling.service"]"#), at: Date
 check(soloStore.blocker(soloChoice, on: "msf") == "Always-on halogen-inkling.service here; spark-serve leaves msf alone", "A pinned box blocks the solo card with the reason")
 check(soloStore.liveServices.map(\.host) == ["msf", "amd"] && soloStore.summary(soloStore.box("msf")!) == "Always on · inkling-2-mini", "Both boxes' services show")
 print("Strix always-on Overview and solo cluster smoke passed.")
+
+
+// 5-Node Ring tab & cards (spark-ring-serve)
+check(Ring5Facts.cards.count == 4, "5-Node Ring exposes all 4 sourced cards")
+check(Ring5Facts.sparkRingURL == "http://192.168.86.36:8790", "5-Node Ring links to spark-ring on :8790")
+check(Ring5Facts.startLabel == "Start" && Ring5Facts.stopLabel == "Stop", "5-Node Ring uses plain Start/Stop buttons")
+check(Ring5Facts.hermesLabel == "Use in Hermes" && Ring5Facts.orcaLabel == "Use in Orca", "5-Node Ring keeps Hermes and Orca handoff buttons")
+check(Ring5Facts.cards.first(where: { $0.id == "qwen38-flash-next-mcdma" })?.tokS != nil, "Qwen3.8-Flash-Next carries sourced tok/s")
+check(Ring5Facts.cards.first(where: { $0.id == "qwen4-35b-a3b-ring" })?.tokS == nil, "Qwen4-35B-A3B does not invent unmeasured tok/s")
+check(Ring5Facts.cards.allSatisfy { Ring5Facts.jouleLine($0).contains("tok/J:") }, "Every 5-Node Ring card shows tokens/joule")

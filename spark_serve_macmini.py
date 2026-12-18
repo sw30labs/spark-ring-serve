@@ -27,7 +27,7 @@ SECTION = "macmini"
 DEFAULT_MACHINE = {"name": "Mac mini", "product": "Mac mini", "chip": "Apple silicon", "memory_gb": 64}
 SSH_SECONDS = 20
 RECORD_DIR = "~/Library/Application Support/Splash/runtime"
-LOG_DIR = "~/Library/Logs/spark-serve-macmini"
+LOG_DIR = "~/Library/Logs/spark-ring-serve-macmini"
 
 
 class MacMiniError(mac.MacOSError):

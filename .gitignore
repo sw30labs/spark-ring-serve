@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 *.pyo
 gui/SparkServeApp.app/
+gui/SparkRingServeApp.app/
 gui-poc/
 models.toml
 models.toml.bak*

@@ -2676,6 +2676,8 @@ def build_parser(extra_nodes: tuple[str, ...] = (), ring_nodes: tuple[str, ...] 
         description="Manage vLLM cluster recipes and two independent YuE workers.",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
+    p_ring5 = sub.add_parser("ring5", help="Show 5-node hybrid RoCE v2 ring pool and sourced model cards")
+    p_ring5.add_argument("--json", action="store_true", help="Output 5-node ring catalog as JSON")
 
     lst = sub.add_parser("list", help="show catalog")
     lst.add_argument("--json", action="store_true", help="emit catalog as JSON")
@@ -2878,6 +2880,9 @@ def main(argv: list[str] | None = None) -> None:
             die(str(exc))
         except KeyboardInterrupt:
             die("Benchmark interrupted", 130)
+    elif args.cmd == "ring5":
+        from spark_serve_ring5 import main_ring5
+        raise SystemExit(main_ring5(json_mode=bool(args.json)))
     elif args.cmd == "stop":
         _JSON_MODE = bool(args.json)
         cmd_stop(cfg, cancel_jobs=args.cancel_jobs, node=args.node, json_mode=args.json,
